@@ -12,6 +12,12 @@ public enum AppPaths {
     public static var bin: URL { ensure(support.appendingPathComponent("bin", isDirectory: true)) }
     public static var archives: URL { ensure(support.appendingPathComponent("archives", isDirectory: true)) }
     public static var catalogs: URL { ensure(support.appendingPathComponent("catalogs", isDirectory: true)) }
+    public static var logs: URL {
+        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
+        return ensure(base.appendingPathComponent("Logs/YTArr", isDirectory: true))
+    }
+    public static var logFile: URL { logs.appendingPathComponent("ytarr.log") }
     public static var stateFile: URL { support.appendingPathComponent("state.json") }
 
     public static func expand(_ path: String) -> String { (path as NSString).expandingTildeInPath }

@@ -42,8 +42,69 @@ private func html(_ s: String, status: HTTPResponse.Status = .ok) -> Response {
     Response(status: status, headers: [.contentType: "text/html; charset=utf-8"],
              body: ResponseBody(byteBuffer: ByteBuffer(string: s)))
 }
+/// Streams a file, honouring Range requests (podcast apps seek and resume).
+private func serveFile(_ path: String, mime: String, request: Request) -> Response {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+          let size = (attrs[.size] as? NSNumber)?.intValue, size > 0 else { return Response(status: .notFound) }
+    var start = 0, end = size - 1, partial = false
+    if let r = request.headers[.range], r.hasPrefix("bytes="), !r.contains(",") {
+        let parts = r.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        if parts.count == 2 {
+            if parts[0].isEmpty, let n = Int(parts[1]), n > 0 { start = max(0, size - n) }
+            else if let a = Int(parts[0]) { start = a; if let b = Int(parts[1]) { end = min(b, size - 1) } }
+            partial = true
+        }
+        if start > end || start >= size {
+            return Response(status: .rangeNotSatisfiable, headers: [.contentRange: "bytes */\(size)"])
+        }
+    }
+    let length = end - start + 1
+    var headers: HTTPFields = [.contentType: mime, .acceptRanges: "bytes"]
+    if partial { headers[.contentRange] = "bytes \(start)-\(end)/\(size)" }
+    let from = start
+    return Response(status: partial ? .partialContent : .ok, headers: headers,
+                    body: ResponseBody(contentLength: length) { writer in
+        guard let h = FileHandle(forReadingAtPath: path) else { try await writer.finish(nil); return }
+        defer { try? h.close() }
+        try h.seek(toOffset: UInt64(from))
+        var remaining = length
+        while remaining > 0 {
+            guard let d = try h.read(upToCount: min(262_144, remaining)), !d.isEmpty else { break }
+            remaining -= d.count
+            try await writer.write(ByteBuffer(data: d))
+        }
+        try await writer.finish(nil)
+    })
+}
+/// "2.5" (MB/s) -> 2500 KB/s; blank, zero or junk -> nil (no limit).
+private func Self_mbToKBps(_ s: String) -> Int? {
+    guard let mb = Double(s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")), mb > 0 else { return nil }
+    return max(1, Int((mb * 1000).rounded()))
+}
 private func redirect(_ to: String) -> Response { Response(status: .seeOther, headers: [.location: to]) }
 private func notFound() -> Response { html("<h1>Not found</h1>", status: .notFound) }
+
+/// Applies the Media servers form to settings. Keys are never sent back to the browser, so a blank key field means "keep the saved one".
+private func applyMediaFields(_ f: Form, _ s: inout Settings) {
+    s.jellyfinURL = f.str("jellyfinURL")
+    if !f.str("jellyfinAPIKey").isEmpty { s.jellyfinAPIKey = f.str("jellyfinAPIKey") }
+    if s.jellyfinURL?.isEmpty == true { s.jellyfinAPIKey = nil }
+    s.absURL = f.str("absURL")
+    if !f.str("absAPIToken").isEmpty { s.absAPIToken = f.str("absAPIToken") }
+    if s.absURL?.isEmpty == true { s.absAPIToken = nil }
+}
+
+/// Applies the Phone notifications form to settings (blank secret = keep the saved one).
+private func applyNotificationFields(_ f: Form, _ s: inout Settings) {
+    s.pushService = ["ntfy", "pushover"].contains(f.str("pushService")) ? f.str("pushService") : nil
+    s.ntfyServer = f.str("ntfyServer").isEmpty ? nil : f.str("ntfyServer")
+    s.ntfyTopic = f.str("ntfyTopic").isEmpty ? nil : f.str("ntfyTopic")
+    if !f.str("ntfyToken").isEmpty { s.ntfyToken = f.str("ntfyToken") }
+    if s.ntfyTopic == nil { s.ntfyToken = nil }
+    if !f.str("pushoverUserKey").isEmpty { s.pushoverUserKey = f.str("pushoverUserKey") }
+    if !f.str("pushoverAppToken").isEmpty { s.pushoverAppToken = f.str("pushoverAppToken") }
+    s.pushOnDownload = f.bool("pushOnDownload"); s.pushOnNew = f.bool("pushOnNew"); s.pushOnProblem = f.bool("pushOnProblem")
+}
 
 private func form(_ request: Request) async throws -> Form {
     let buf = try await request.body.collect(upTo: 1 << 20)
@@ -98,9 +159,14 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     }
 
     // ---- Sources
-    router.get("/") { _, _ in
-        html(H.page("Sources", active: "sources", status: await engine.status(), refresh: true,
-                    Pages.sources(await store.snapshot(), await engine.status())))
+    router.get("/") { request, _ in
+        let st = await store.snapshot()
+        var base: String?
+        if st.sources.contains(where: { $0.podcastFeed == true }) {
+            base = "http://\(request.head.authority ?? "localhost")/feeds/\(await store.feedToken())/"
+        }
+        return html(H.page("Sources", active: "sources", status: await engine.status(), refresh: true,
+                           Pages.sources(st, await engine.status(), feedBase: base)))
     }
     // Library lists come live from the media servers (nothing hardcoded); a failure just disables that picker.
     @Sendable func choices(_ configured: Bool, _ fetch: @Sendable () async throws -> [MediaLibrary]) async -> Pages.MediaChoices {
@@ -120,11 +186,15 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         return html(H.page("Add source", active: "sources", status: await engine.status(),
                            Pages.sourceForm(st, nil, isNew: true, jellyfin: m.jellyfin, audiobookshelf: m.abs)))
     }
-    router.get("/sources/:id") { _, ctx in
+    router.get("/sources/:id") { request, ctx in
         guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
         let m = await mediaChoices()
+        var feed: String?
+        if s.podcastFeed == true {
+            feed = "http://\(request.head.authority ?? "localhost")/feeds/\(await store.feedToken())/\(id.uuidString)/feed.xml"
+        }
         return html(H.page(s.name, active: "sources", status: await engine.status(),
-                           Pages.sourceForm(await store.snapshot(), s, isNew: false, jellyfin: m.jellyfin, audiobookshelf: m.abs)))
+                           Pages.sourceForm(await store.snapshot(), s, isNew: false, jellyfin: m.jellyfin, audiobookshelf: m.abs, feedURL: feed)))
     }
     @Sendable func apply(_ f: Form, to s: inout Source) {
         s.name = f.str("name"); s.url = f.str("url")
@@ -136,7 +206,9 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         s.backfillMode = BackfillMode(rawValue: f.str("backfill")) ?? .nothing
         s.backfillCount = max(0, f.int("count", default: 10))
         s.maxPerCheck = f.int("maxPerCheck", default: 0) > 0 ? f.int("maxPerCheck", default: 0) : nil
+        s.keepLast = f.int("keepLast", default: 0) > 0 ? f.int("keepLast", default: 0) : nil
         s.monitorOnly = f.bool("monitorOnly")
+        s.podcastFeed = f.bool("podcastFeed")
         s.saveChannelCover = f.bool("channelCover")
         s.skipShorts = f.bool("skipShorts"); s.skipLive = f.bool("skipLive")
         s.titleRegex = f.str("titleRegex"); s.extraArgs = f.str("extraArgs")
@@ -152,13 +224,15 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         await store.upsert(s)
         await engine.checkNow(s.id)          // first check right away
         // "Index only" sources go straight to the picker; it fills in once the scan finishes.
+        if s.podcastFeed == true { return redirect("/sources/\(s.id)") }   // so the new feed link is right there
         return redirect(s.backfillMode == .nothing || s.monitorOnly == true ? "/sources/\(s.id)/browse" : "/")
     }
     router.post("/sources/:id") { request, ctx in
         guard let id = uuid(ctx), var s = await store.source(id) else { return notFound() }
+        let hadFeed = s.podcastFeed == true
         apply(try await form(request), to: &s)
         await store.upsert(s)
-        return redirect("/")
+        return redirect(s.podcastFeed == true && !hadFeed ? "/sources/\(id)" : "/")
     }
     router.post("/sources/:id/delete") { _, ctx in
         if let id = uuid(ctx) { await store.deleteSource(id) }
@@ -175,13 +249,33 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         await store.clearNew(id)
         return redirect("/sources/\(id)/browse")
     }
-    router.get("/sources/:id/browse") { _, ctx in
+    router.get("/sources/:id/browse") { request, ctx in
         guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
         let status = await engine.status()
         let busy = status.running == s.name
         return html(H.page(s.name, active: "sources", status: status, refresh: busy,
                            Pages.browse(s, videos: await store.catalog(id, .videos), playlists: await store.catalog(id, .playlists),
-                                        busy: busy, progress: status.progress)))
+                                        busy: busy, progress: status.progress,
+                                        showIgnored: request.uri.query?.contains("ignored=1") == true)))
+    }
+    router.post("/sources/:id/ignore") { request, ctx in
+        guard let id = uuid(ctx) else { return notFound() }
+        await store.setIgnored(id, ids: try await form(request).all("v"), ignored: true)
+        return redirect("/sources/\(id)/browse")
+    }
+    router.post("/sources/:id/download-all/:section") { _, ctx in
+        guard let id = uuid(ctx) else { return notFound() }
+        let sec = ctx.parameters.get("section") ?? "video"
+        let todo = await store.catalog(id, .videos).filter {
+            !$0.downloaded && $0.ignored != true && ($0.section ?? "video") == sec
+        }
+        await engine.download(id, videoIDs: Array(todo.prefix(500)).map(\.id))
+        return redirect("/activity")
+    }
+    router.post("/sources/:id/unignore") { request, ctx in
+        guard let id = uuid(ctx) else { return notFound() }
+        await store.setIgnored(id, ids: try await form(request).all("v"), ignored: false)
+        return redirect("/sources/\(id)/browse#ign")
     }
     router.post("/sources/:id/cover") { _, ctx in
         guard let id = uuid(ctx) else { return notFound() }
@@ -281,27 +375,54 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     }
     router.post("/settings") { request, _ in
         let f = try await form(request)
+        let sec = f.str("section")
         await store.mutateSettings { s in
-            s.libraryRoot = f.str("libraryRoot").isEmpty ? s.libraryRoot : f.str("libraryRoot")
-            s.autoUpdate = f.bool("autoUpdate")
-            s.updateIntervalHours = max(1, f.int("updateIntervalHours", default: 24))
-            s.updateChannel = ["stable", "nightly", "master"].contains(f.str("updateChannel")) ? f.str("updateChannel") : "stable"
-            s.cookiesBrowser = f.str("cookiesBrowser"); s.cookiesFile = f.str("cookiesFile")
-            s.sleepMinSeconds = max(0, f.int("sleepMin", default: 5))
-            s.sleepMaxSeconds = max(s.sleepMinSeconds, f.int("sleepMax", default: 15))
-            s.globalExtraArgs = f.str("globalExtraArgs"); s.ytdlpPathOverride = f.str("ytdlpPathOverride")
-            // Keys are never sent back to the browser, so a blank key field means "keep the saved one".
-            s.jellyfinURL = f.str("jellyfinURL")
-            if !f.str("jellyfinAPIKey").isEmpty { s.jellyfinAPIKey = f.str("jellyfinAPIKey") }
-            if s.jellyfinURL?.isEmpty == true { s.jellyfinAPIKey = nil }
-            s.absURL = f.str("absURL")
-            if !f.str("absAPIToken").isEmpty { s.absAPIToken = f.str("absAPIToken") }
-            if s.absURL?.isEmpty == true { s.absAPIToken = nil }
+            switch sec {
+            case "general":
+                s.libraryRoot = f.str("libraryRoot").isEmpty ? s.libraryRoot : f.str("libraryRoot")
+                s.autoUpdate = f.bool("autoUpdate")
+                s.fillDates = f.bool("fillDates")
+                s.updateIntervalHours = max(1, f.int("updateIntervalHours", default: 24))
+                s.updateChannel = ["stable", "nightly", "master"].contains(f.str("updateChannel")) ? f.str("updateChannel") : "stable"
+                s.cookiesBrowser = f.str("cookiesBrowser"); s.cookiesFile = f.str("cookiesFile")
+                s.sleepMinSeconds = max(0, f.int("sleepMin", default: 5))
+                s.sleepMaxSeconds = max(s.sleepMinSeconds, f.int("sleepMax", default: 15))
+                s.globalExtraArgs = f.str("globalExtraArgs"); s.ytdlpPathOverride = f.str("ytdlpPathOverride")
+            case "downloads":
+                s.minFreeGB = max(0, f.int("minFreeGB", default: 5))
+                s.speedLimitKBps = Self_mbToKBps(f.str("speedLimitMB"))
+            case "media":
+                applyMediaFields(f, &s)
+            case "notifications":
+                applyNotificationFields(f, &s)
+            default:
+                break
+            }
         }
-        return redirect("/settings")
+        let known = ["general", "downloads", "media", "notifications"]
+        return redirect(known.contains(sec) ? "/settings#\(sec)" : "/settings")
     }
-    router.post("/settings/media-test") { _, _ in
-        let s = await store.snapshot().settings
+    router.post("/settings/push-test") { request, _ in
+        // Tests what is typed in the form, saved or not (blank key fields use the saved keys).
+        let f = try await form(request)
+        var s = await store.snapshot().settings
+        applyNotificationFields(f, &s)
+        var out: String
+        if !Push.configured(s) {
+            out = "<p class=bad>\(H.esc(Push.PushError.notConfigured.localizedDescription))</p>"
+        } else {
+            do {
+                try await Push.send(Engine.Notice(kind: .newVideos, title: "YTArr test", body: "Phone notifications are working."), settings: s)
+                out = "<p class=ok>Sent. It should arrive on your phone in a moment.</p>"
+            } catch { out = "<p class=bad>\(H.esc(error.localizedDescription))</p>" }
+        }
+        return html(H.page("Test notification", active: "settings", status: await engine.status(),
+                           "<h1>Phone notification test</h1>\(out)<p><a class=\"btn\" href=\"/settings#notifications\">Back to Settings</a></p>"))
+    }
+    router.post("/settings/media-test") { request, _ in
+        let f = try await form(request)
+        var s = await store.snapshot().settings
+        applyMediaFields(f, &s)
         var out = ""
         if MediaServers.jellyfinConfigured(s) {
             do {
@@ -316,7 +437,95 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
             } catch { out += "<p class=bad>Audiobookshelf: \(H.esc(error.localizedDescription))</p>" }
         } else { out += "<p class=mut>Audiobookshelf: not configured.</p>" }
         return html(H.page("Media servers", active: "settings", status: await engine.status(),
-                           "<h1>Media servers</h1>\(out)<p><a class=\"btn\" href=\"/settings\">Back to Settings</a></p>"))
+                           "<h1>Media servers</h1>\(out)<p><a class=\"btn\" href=\"/settings#media\">Back to Settings</a></p>"))
+    }
+    router.post("/downloads/pause") { request, _ in
+        let m = try await form(request).int("m", default: 0)
+        await engine.pauseDownloads(minutes: m > 0 ? m : nil)
+        return redirect("/activity")
+    }
+    router.post("/downloads/resume") { _, _ in await engine.resumeDownloads(); return redirect("/activity") }
+    router.post("/downloads/limit") { request, _ in
+        let f = try await form(request)
+        let m = f.int("m", default: 0)
+        await engine.setTempLimit(kbps: Self_mbToKBps(f.str("mb")), minutes: m > 0 ? m : nil)
+        return redirect("/activity")
+    }
+    router.post("/downloads/limit-clear") { _, _ in await engine.setTempLimit(kbps: nil, minutes: nil); return redirect("/activity") }
+    router.post("/schedule/add") { request, _ in
+        let f = try await form(request)
+        let days = f.all("day").compactMap(Int.init).filter { (1...7).contains($0) }
+        let t = f.str("time").split(separator: ":").compactMap { Int($0) }
+        let action = ScheduleRule.Action(rawValue: f.str("action")) ?? .pause
+        let kbps = Self_mbToKBps(f.str("mb"))
+        guard !days.isEmpty, t.count >= 2, (0..<24).contains(t[0]), (0..<60).contains(t[1]), action != .limit || kbps != nil else {
+            return html(H.page("Schedule", active: "settings", status: await engine.status(),
+                               "<h1>Schedule</h1><p class=bad>Pick at least one day and a time (and a speed for \"Limit speed\").</p><p><a class=\"btn\" href=\"/settings#downloads\">Back</a></p>"),
+                        status: .badRequest)
+        }
+        let rule = ScheduleRule(days: days, minute: t[0] * 60 + t[1], action: action, limitKBps: action == .limit ? kbps : nil)
+        await store.mutateSettings { $0.schedule = ($0.schedule ?? []) + [rule] }
+        return redirect("/settings#downloads")
+    }
+    router.post("/schedule/delete") { request, _ in
+        let id = UUID(uuidString: try await form(request).str("id"))
+        await store.mutateSettings { $0.schedule?.removeAll { $0.id == id } }
+        return redirect("/settings#downloads")
+    }
+    // ---- Podcast feeds (open without sign-in, but only with the secret token in the link)
+    @Sendable func feedSource(_ ctx: BasicRequestContext) async -> Source? {
+        guard AuthState.secureEqual(ctx.parameters.get("token") ?? "", await store.feedToken()),
+              let id = uuid(ctx), let s = await store.source(id), s.podcastFeed == true else { return nil }
+        return s
+    }
+    router.get("/feeds/:token/:id/feed.xml") { request, ctx in
+        guard let s = await feedSource(ctx) else { return Response(status: .notFound) }
+        let items = PodcastFeed.items(records: await store.episodes(s.id, sourceName: s.name), catalog: await store.catalog(s.id, .videos))
+        let base = "http://\(request.head.authority ?? "localhost")/feeds/\(ctx.parameters.get("token") ?? "")/\(s.id.uuidString)/"
+        let xml = PodcastFeed.xml(title: s.name, feedLink: base + "feed.xml", mediaBase: base + "media/", items: items)
+        return Response(status: .ok, headers: [.contentType: "application/rss+xml; charset=utf-8"],
+                        body: ResponseBody(byteBuffer: ByteBuffer(string: xml)))
+    }
+    router.get("/feeds/:token/:id/media/:file") { request, ctx in
+        guard let s = await feedSource(ctx), let file = ctx.parameters.get("file") else { return Response(status: .notFound) }
+        let items = PodcastFeed.items(records: await store.episodes(s.id, sourceName: s.name), catalog: [], limit: 100_000)
+        guard let item = items.first(where: { file == $0.id + ($0.ext.isEmpty ? "" : "." + $0.ext) || file == $0.id }) else {
+            return Response(status: .notFound)
+        }
+        return serveFile(item.path, mime: PodcastFeed.mime(item.ext), request: request)
+    }
+    router.post("/settings/feed-token-reset") { _, _ in
+        await store.mutateSettings { $0.feedToken = nil }
+        _ = await store.feedToken()
+        return redirect("/settings#podcast")
+    }
+    router.get("/backup") { _, _ in
+        do {
+            let data = try Backup.export()
+            let day = ISO8601DateFormatter().string(from: Date()).prefix(10)
+            return Response(status: .ok,
+                            headers: [.contentType: "application/zip",
+                                      .contentDisposition: "attachment; filename=\"YTArr-backup-\(day).zip\""],
+                            body: ResponseBody(byteBuffer: ByteBuffer(data: data)))
+        } catch {
+            return html("<h1>Backup failed</h1><p class=bad>\(H.esc(error.localizedDescription))</p>", status: .internalServerError)
+        }
+    }
+    router.post("/backup/restore") { request, _ in
+        let f = try await form(request)
+        let status = await engine.status()
+        var msg: String
+        if status.running != nil || !status.queued.isEmpty {
+            msg = "<p class=bad>YTArr is busy. Wait for the current work to finish (see Activity), then try again.</p>"
+        } else {
+            do {
+                try Backup.restore(zipPath: f.str("path"))
+                msg = await store.reload() ? "<p class=ok>Restored. Sources, profiles, settings, archives and catalogs are back. The previous state was kept as state.json.before-restore.</p>"
+                                           : "<p class=bad>The files were restored but couldn't be loaded. Restart YTArr.</p>"
+            } catch { msg = "<p class=bad>\(H.esc(error.localizedDescription))</p>" }
+        }
+        return html(H.page("Restore", active: "settings", status: await engine.status(),
+                           "<h1>Restore backup</h1>\(msg)<p><a class=\"btn\" href=\"/settings#backup\">Back to Settings</a></p>"))
     }
     router.post("/settings/ytdlp-update") { _, _ in await engine.updateYtDlpNow(); return redirect("/settings") }
 

@@ -2,16 +2,18 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 import UserNotifications
+import Sparkle
 import YTArrCore
 
 /// Menu-bar host: runs the YTArr server in-process.
 @main
 struct MyApp: App {
     @State private var host = ServerHost()
+    private let updater = Updater()
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent(host: host)
+            MenuContent(host: host, updater: updater)
         } label: {
             Image("MenuBarIcon")
         }
@@ -87,12 +89,15 @@ final class ServerHost {
     }
 
     func checkAll() { Task { await engine.checkAll() } }
+    func pauseDownloads() { Task { await engine.pauseDownloads(minutes: nil) } }
+    func resumeDownloads() { Task { await engine.resumeDownloads() } }
     func updateYtDlp() { Task { await engine.updateYtDlpNow() } }
     func openUI() { NSWorkspace.shared.open(url) }
 }
 
 struct MenuContent: View {
     let host: ServerHost
+    let updater: Updater
     @Environment(\.openWindow) private var openWindow
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
@@ -108,8 +113,15 @@ struct MenuContent: View {
         }
         Divider()
         Button("Open Web UI") { host.openUI() }.keyboardShortcut("o")
+        if host.status?.downloadsPaused == true {
+            Button("Resume Downloads") { host.resumeDownloads() }
+        } else {
+            Button("Pause Downloads") { host.pauseDownloads() }
+        }
         Button("Check All Sources Now") { host.checkAll() }
         Button("Update yt-dlp Now") { host.updateYtDlp() }
+        Button("Check for YTArr Updates...") { updater.checkForUpdates() }
+            .disabled(!updater.isConfigured)
         Button("Settings...") { NSApplication.shared.activate(ignoringOtherApps: true); openWindow(id: "settings") }.keyboardShortcut(",")
         Divider()
         Toggle("Launch at Login", isOn: $launchAtLogin)
@@ -138,4 +150,19 @@ enum Notifier {
         if notice.kind == .problem { c.sound = .default }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
+}
+
+/// Sparkle self-updater. It only starts when a real public key is in Info.plist (SUPublicEDKey),
+/// so a build made before the key is set up doesn't show update errors.
+final class Updater {
+    let controller: SPUStandardUpdaterController
+    let isConfigured: Bool
+
+    init() {
+        let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? ""
+        isConfigured = !key.isEmpty && !key.hasPrefix("REPLACE")
+        controller = SPUStandardUpdaterController(startingUpdater: isConfigured, updaterDelegate: nil, userDriverDelegate: nil)
+    }
+
+    func checkForUpdates() { controller.checkForUpdates(nil) }
 }

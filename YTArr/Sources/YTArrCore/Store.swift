@@ -38,6 +38,15 @@ public actor Store {
     }
 
     public func snapshot() -> State { state }
+
+    /// Re-reads state.json after a restore. Returns false (and keeps the current state) if it can't be read.
+    public func reload() -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        guard let s = try? dec.decode(State.self, from: data) else { return false }
+        state = s
+        return true
+    }
     public func source(_ id: UUID) -> Source? { state.sources.first { $0.id == id } }
     public func profile(_ id: UUID) -> Profile? { state.profiles.first { $0.id == id } }
 
@@ -66,6 +75,7 @@ public actor Store {
         state.sources.removeAll { $0.id == id }
         try? FileManager.default.removeItem(at: archiveURL(for: id))
         for k in [CatalogKind.videos, .playlists] { try? FileManager.default.removeItem(at: catalogURL(for: id, kind: k)) }
+        try? FileManager.default.removeItem(at: episodesURL(for: id))
         save()
     }
     public func update(settings: Settings) { state.settings = settings; save() }
@@ -78,6 +88,54 @@ public actor Store {
         state.history.insert(r, at: 0)
         if state.history.count > 500 { state.history.removeLast(state.history.count - 500) }
         save()
+    }
+
+    // MARK: Podcast episodes (everything a source downloaded, kept apart from the capped history)
+
+    public nonisolated func episodesURL(for id: UUID) -> URL {
+        AppPaths.catalogs.appendingPathComponent("\(id.uuidString).episodes.json")
+    }
+
+    private func readEpisodes(_ id: UUID) -> [DownloadRecord]? {
+        guard let data = try? Data(contentsOf: episodesURL(for: id)) else { return nil }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return try? dec.decode([DownloadRecord].self, from: data)
+    }
+
+    private func writeEpisodes(_ id: UUID, _ list: [DownloadRecord]) {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        guard let data = try? enc.encode(list) else { return }
+        try? data.write(to: episodesURL(for: id), options: .atomic)
+    }
+
+    /// Newest first. The first time, it's seeded from the download history (what's still in the last 500).
+    public func episodes(_ id: UUID, sourceName: String) -> [DownloadRecord] {
+        if let l = readEpisodes(id) { return l }
+        let seeded = state.history.filter { $0.sourceName == sourceName }
+        writeEpisodes(id, seeded)
+        return seeded
+    }
+
+    public func appendEpisode(_ id: UUID, _ r: DownloadRecord) {
+        var list = readEpisodes(id) ?? state.history.filter { $0.videoID != r.videoID && $0.sourceName == (state.sources.first { $0.id == id }?.name ?? "") }
+        list.removeAll { $0.videoID == r.videoID }
+        list.insert(r, at: 0)
+        writeEpisodes(id, list)
+    }
+
+    public func removeEpisodes(_ id: UUID, videoIDs: Set<String>) {
+        guard var list = readEpisodes(id) else { return }
+        list.removeAll { videoIDs.contains($0.videoID) }
+        writeEpisodes(id, list)
+    }
+
+    /// The secret in feed links; created on first use.
+    public func feedToken() -> String {
+        if let t = state.settings.feedToken, !t.isEmpty { return t }
+        let chars = Array("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        let t = String((0..<28).map { _ in chars.randomElement()! })
+        state.settings.feedToken = t; save()
+        return t
     }
 
     public nonisolated func archiveURL(for id: UUID) -> URL {
@@ -95,10 +153,19 @@ public actor Store {
         return (try? JSONDecoder().decode([CatalogEntry].self, from: data)) ?? []
     }
 
-    /// Saves a fresh scan, keeping the "downloaded" flag of entries we already knew about.
+    /// Saves a fresh scan, keeping what we already knew about entries that are still listed
+    /// (downloaded / ignored / new flags, and an exact date over a rough one).
     public func saveCatalog(_ id: UUID, _ kind: CatalogKind, _ entries: [CatalogEntry]) {
-        let had = Set(catalog(id, kind).filter(\.downloaded).map(\.id))
-        let merged = entries.map { e -> CatalogEntry in var e = e; if had.contains(e.id) { e.downloaded = true }; return e }
+        var old: [String: CatalogEntry] = [:]
+        for e in catalog(id, kind) where old[e.id] == nil { old[e.id] = e }
+        let merged = entries.map { n -> CatalogEntry in
+            var e = n
+            guard let o = old[e.id] else { return e }
+            if o.downloaded { e.downloaded = true }
+            e.ignored = o.ignored; e.isNew = o.isNew
+            if o.dateApprox != true, let d = o.date, e.dateApprox == true || e.date == nil { e.date = d; e.dateApprox = o.dateApprox }
+            return e
+        }
         writeCatalog(id, kind, merged)
     }
 
@@ -111,12 +178,70 @@ public actor Store {
         writeCatalog(id, .videos, entries)
     }
 
-    /// Adds videos we haven't listed before to the front of the catalog, flagged as new. Returns just those.
-    public func mergeNew(_ id: UUID, _ listed: [CatalogEntry]) -> [CatalogEntry] {
-        let current = catalog(id, .videos)
+    /// Marks entries as "already had" in the source's download archive, so yt-dlp never fetches them on its own.
+    public func appendArchive(_ id: UUID, _ entries: [CatalogEntry]) {
+        let url = archiveURL(for: id)
+        let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let have = Set(existing.split(separator: "\n").map(String.init))
+        let add = entries.map { $0.key.lowercased() + " " + $0.id }.filter { !have.contains($0) }
+        guard !add.isEmpty else { return }
+        let sep = existing.isEmpty || existing.hasSuffix("\n") ? "" : "\n"
+        try? (existing + sep + add.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Adds entries we haven't listed before (not flagged new), e.g. the first listing of a Shorts tab.
+    public func addEntries(_ id: UUID, _ entries: [CatalogEntry]) {
+        var current = catalog(id, .videos)
         let known = Set(current.map(\.id))
-        let fresh = listed.filter { !known.contains($0.id) }.map { e -> CatalogEntry in var e = e; e.isNew = true; return e }
-        if !fresh.isEmpty { writeCatalog(id, .videos, fresh + current) }
+        let add = entries.filter { !known.contains($0.id) }
+        guard !add.isEmpty else { return }
+        current += add
+        writeCatalog(id, .videos, current)
+    }
+
+    /// Ignoring hides videos from Browse and, via the archive, keeps them from downloading automatically.
+    /// Restoring only un-hides them: they stay marked as had, so download them from Browse.
+    public func setIgnored(_ id: UUID, ids: [String], ignored: Bool) {
+        let set = Set(ids)
+        var entries = catalog(id, .videos)
+        var touched: [CatalogEntry] = []
+        for i in entries.indices where set.contains(entries[i].id) && !entries[i].downloaded {
+            entries[i].ignored = ignored ? true : nil
+            if ignored { entries[i].isNew = nil; touched.append(entries[i]) }
+        }
+        writeCatalog(id, .videos, entries)
+        if ignored { appendArchive(id, touched) }
+    }
+
+    /// Fills in looked-up details: the exact date ("" = couldn't be found) and, for videos listed without one, the length.
+    public func setMeta(_ id: UUID, _ kind: CatalogKind, _ meta: [String: (date: String, duration: String)]) {
+        guard !meta.isEmpty else { return }
+        var entries = catalog(id, kind)
+        for i in entries.indices {
+            guard let m = meta[entries[i].id] else { continue }
+            entries[i].date = m.date; entries[i].dateApprox = nil
+            if entries[i].duration.isEmpty, !m.duration.isEmpty { entries[i].duration = m.duration }
+        }
+        writeCatalog(id, kind, entries)
+    }
+
+    /// Adds videos we haven't listed before to the front of the catalog, flagged as new. Returns just those.
+    /// Also upgrades rough dates of known videos to exact ones.
+    public func mergeNew(_ id: UUID, _ listed: [CatalogEntry]) -> [CatalogEntry] {
+        var current = catalog(id, .videos)
+        var idx: [String: Int] = [:]
+        for (i, e) in current.enumerated() where idx[e.id] == nil { idx[e.id] = i }
+        var changed = false
+        var fresh: [CatalogEntry] = []
+        for var e in listed {
+            if let i = idx[e.id] {
+                if e.dateApprox == nil, let d = e.date, current[i].dateApprox == true || current[i].date == nil {
+                    current[i].date = d; current[i].dateApprox = nil; changed = true
+                }
+            } else { e.isNew = true; fresh.append(e) }
+        }
+        if !fresh.isEmpty { current = fresh + current; changed = true }
+        if changed { writeCatalog(id, .videos, current) }
         return fresh
     }
 

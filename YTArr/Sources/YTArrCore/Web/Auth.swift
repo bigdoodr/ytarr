@@ -74,6 +74,7 @@ struct FormsAuth<Context: RequestContext>: RouterMiddleware {
     func handle(_ request: Request, context: Context, next: (Request, Context) async throws -> Response) async throws -> Response {
         let path = request.uri.path
         if path == "/login" { return try await next(request, context) }
+        if path.hasPrefix("/feeds/") { return try await next(request, context) }   // podcast feeds: guarded by their secret link
         if let token = request.cookies[AuthState.cookieName]?.value, state.isValid(token) { return try await next(request, context) }
         if basicMatches(request) { return try await next(request, context) }
 

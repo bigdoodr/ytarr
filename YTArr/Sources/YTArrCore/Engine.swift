@@ -11,6 +11,8 @@ public actor Engine {
         public var ytdlpPath: String?
         public var ffmpegDir: String?
         public var pausedUntil: Date?      // set while waiting out a YouTube rate limit
+        public var downloadsPaused = false // paused by the quick toggle or the schedule
+        public var downloadsNote = ""      // e.g. "Downloads paused until Mon 8:00 AM", "Limited to 2 MB/s"
     }
 
     /// Something worth telling the person about (new downloads, or a source that started failing).
@@ -31,6 +33,8 @@ public actor Engine {
         case scanPlaylists(UUID)
         case download(UUID, [String])
         case refreshCover(UUID)
+
+        var isDownload: Bool { if case .download = self { return true }; return false }
     }
 
     private var queue: [UUID] = []
@@ -50,10 +54,18 @@ public actor Engine {
     private var cachedVersion: String?
     private var cachedPath: String?
     private var versionDirty = true
+    private var fillTick = 0
+    // Download controls (like SABnzbd): quick pause / temporary limit live in memory; the schedule is in Settings.
+    private var manualPauseUntil: Date?
+    private var tempLimit: (kbps: Int, until: Date)?
+    private var scheduleIgnoredUntil: Date?
+    private var currentIsDownload = false
+    private var pauseStop = false
 
     public init(store: Store, ytdlp: YtDlpManager = YtDlpManager()) {
         self.store = store
         self.ytdlp = ytdlp
+        self.log = Self.savedLogTail()
     }
 
     // MARK: Lifecycle
@@ -70,6 +82,17 @@ public actor Engine {
 
     /// The host app sets this to show system notifications. Engine-only use (ytarrd) can leave it unset.
     public func setNotifier(_ f: (@Sendable (Notice) -> Void)?) { notifier = f }
+
+    /// Tells the Mac (through the app's notifier) and, when set up, the phone (ntfy / Pushover).
+    private func notify(_ n: Notice) {
+        notifier?(n)
+        Task { [store] in
+            let s = await store.snapshot().settings
+            guard Push.configured(s), Push.wants(n.kind, s) else { return }
+            do { try await Push.send(n, settings: s) }
+            catch { self.appendLog("Phone notification failed: \(error.localizedDescription)") }
+        }
+    }
 
     public func stop() { loopTask?.cancel(); loopTask = nil; box.terminate() }
 
@@ -112,9 +135,53 @@ public actor Engine {
             versionDirty = false
         }
         let names = queue.compactMap { id in st.sources.first { $0.id == id }?.name }
+        let pol = policy(st.settings)
         return Status(running: currentName, progress: progress, queued: names, updating: updating,
                       ytdlpVersion: cachedVersion, ytdlpPath: cachedPath, ffmpegDir: ytdlp.ffmpegDirectory(),
-                      pausedUntil: pausedUntil.flatMap { $0 > Date() ? $0 : nil })
+                      pausedUntil: pausedUntil.flatMap { $0 > Date() ? $0 : nil },
+                      downloadsPaused: pol.paused, downloadsNote: pol.note)
+    }
+
+    // MARK: Download controls
+
+    private func policy(_ settings: Settings) -> DownloadPolicy {
+        DownloadSchedule.evaluate(settings: settings, manualPauseUntil: manualPauseUntil, tempLimit: tempLimit,
+                                  scheduleIgnoredUntil: scheduleIgnoredUntil, now: Date())
+    }
+
+    /// Pause downloads for `minutes` (nil = until resumed). Listing and Monitor-only checks keep running.
+    public func pauseDownloads(minutes: Int?) async {
+        manualPauseUntil = minutes.map { Date().addingTimeInterval(Double(max($0, 1)) * 60) } ?? .distantFuture
+        appendLog("Downloads paused" + (minutes.map { " for \($0) min" } ?? " until resumed"))
+        await enforcePause()
+    }
+
+    /// Resume now, also overriding a scheduled pause until the schedule next changes.
+    public func resumeDownloads() async {
+        manualPauseUntil = nil
+        let rules = await store.snapshot().settings.schedule ?? []
+        scheduleIgnoredUntil = DownloadSchedule.nextChange(rules, after: Date())
+        appendLog("Downloads resumed")
+        Task { await self.drain() }
+    }
+
+    /// A temporary speed limit for `minutes` (nil = until cleared); a nil `kbps` clears it. Applies from the next download run.
+    public func setTempLimit(kbps: Int?, minutes: Int?) {
+        if let k = kbps, k > 0 {
+            tempLimit = (k, minutes.map { Date().addingTimeInterval(Double(max($0, 1)) * 60) } ?? .distantFuture)
+            appendLog("Temporary speed limit: \(DownloadSchedule.rateText(k))" + (minutes.map { " for \($0) min" } ?? " until cleared"))
+        } else {
+            tempLimit = nil
+            appendLog("Temporary speed limit cleared")
+        }
+    }
+
+    /// If downloads just became paused while one is running, stop it (partial files resume later).
+    private func enforcePause() async {
+        let st = await store.snapshot()
+        guard policy(st.settings).paused, currentID != nil, currentIsDownload, !pauseStop else { return }
+        pauseStop = true; cancelled = true; box.terminate()
+        appendLog("Downloads are paused: stopped the current download; it resumes when downloads are allowed")
     }
 
     public func recentLog() -> [String] { Array(log.suffix(200).reversed()) }
@@ -122,6 +189,7 @@ public actor Engine {
     // MARK: Scheduling
 
     private func tick() async {
+        await enforcePause()
         await maybeUpdate(force: false)
         let st = await store.snapshot()
         let now = Date()
@@ -130,6 +198,8 @@ public actor Engine {
             queue.append(s.id)
         }
         Task { await self.drain() }
+        fillTick += 1
+        if fillTick % 2 == 0 { Task { await self.fillSomeDates() } }
     }
 
     private func drain() async {
@@ -142,8 +212,18 @@ public actor Engine {
                 queue.removeAll(); jobs.removeAll()
                 break
             }
-            if !jobs.isEmpty { await runJob(jobs.removeFirst()) }
-            else { await runCheck(queue.removeFirst()) }
+            // While downloads are paused, only listing work runs; downloads wait in the queue.
+            let paused = policy(await store.snapshot().settings).paused
+            if let i = jobs.firstIndex(where: { !(paused && $0.isDownload) }) { await runJob(jobs.remove(at: i)); continue }
+            if !jobs.isEmpty { break }
+            if paused {
+                var pick: Int?
+                for (i, id) in queue.enumerated() {
+                    if await store.source(id)?.monitorOnly == true { pick = i; break }
+                }
+                guard let i = pick else { break }
+                await runCheck(queue.remove(at: i))
+            } else { await runCheck(queue.removeFirst()) }
         }
     }
 
@@ -175,8 +255,57 @@ public actor Engine {
     // MARK: Running a check
 
     private func appendLog(_ s: String) {
-        log.append("\(Self.stamp.string(from: Date()))  \(s)")
+        let line = "\(Self.stamp.string(from: Date()))  \(s)"
+        log.append(line)
         if log.count > 600 { log.removeFirst(log.count - 600) }
+        Self.writeLogLine(line)
+    }
+
+    /// The activity log is also kept in ~/Library/Logs/YTArr/ytarr.log (rotated at 2 MB, one older copy kept).
+    private static func writeLogLine(_ line: String) {
+        let url = AppPaths.logFile
+        let fm = FileManager.default
+        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 2_000_000 {
+            let old = url.deletingLastPathComponent().appendingPathComponent("ytarr.1.log")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: url, to: old)
+        }
+        guard let data = (line + "\n").data(using: .utf8) else { return }
+        if let h = try? FileHandle(forWritingTo: url) {
+            defer { try? h.close() }
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: data)
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
+    /// The last lines of the saved log, so the Activity page isn't empty after a restart.
+    static func savedLogTail(_ n: Int = 200) -> [String] {
+        guard let h = try? FileHandle(forReadingFrom: AppPaths.logFile) else { return [] }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        try? h.seek(toOffset: size > 65_536 ? size - 65_536 : 0)
+        guard let data = try? h.readToEnd(), let text = String(data: data, encoding: .utf8) else { return [] }
+        var lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        if size > 65_536, !lines.isEmpty { lines.removeFirst() }   // the first line may be cut off
+        return Array(lines.suffix(n))
+    }
+
+    /// Free space on the volume holding `path` (the nearest folder that exists), in GB.
+    static func freeSpaceGB(at path: String) -> Double? {
+        var p = path
+        while !FileManager.default.fileExists(atPath: p), p.count > 1 { p = (p as NSString).deletingLastPathComponent }
+        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: p),
+              let free = attrs[.systemFreeSize] as? NSNumber else { return nil }
+        return free.doubleValue / 1_000_000_000
+    }
+
+    /// A message when the download folder is short on space (so nothing half-downloads and fills the disk), else nil.
+    static func lowDisk(_ path: String, minGB: Int?) -> String? {
+        let need = minGB ?? 5
+        guard need > 0, let free = freeSpaceGB(at: path), free < Double(need) else { return nil }
+        return String(format: "low disk space: %.1f GB free where downloads go (minimum %d GB, see Settings)", free, need)
     }
     private static let stamp: DateFormatter = {
         let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss"; return f
@@ -203,19 +332,21 @@ public actor Engine {
         let until = Date().addingTimeInterval(Double(t.minutes) * 60)
         pausedUntil = until
         appendLog("Stopped: \(t.reason). Pausing all downloads until \(Self.clock(until)); videos that hadn't finished are not marked as downloaded.")
-        notifier?(Notice(kind: .problem, title: "YTArr paused", body: "\(t.reason). Resuming around \(Self.clock(until))."))
+        notify(Notice(kind: .problem, title: "YTArr paused", body: "\(t.reason). Resuming around \(Self.clock(until))."))
     }
 
-    private func finish(_ id: UUID, _ status: String, markInitial: Bool = false, keepSchedule: Bool = false) async {
+    private func finish(_ id: UUID, _ statusIn: String, markInitial: Bool = false, keepSchedule keepIn: Bool = false) async {
+        var status = statusIn, keepSchedule = keepIn
+        if pauseStop && status == "Cancelled" { status = "Paused - resumes when downloads are allowed"; keepSchedule = true }
         appendLog("[\(currentName ?? "?")] \(status)")
         let previous = await store.source(id)?.lastStatus
         let name = currentName ?? "YTArr"
         if status.hasPrefix("Error") || status.hasPrefix("Blocked") {
             // Only on a change, so a source that keeps failing doesn't notify on every check.
-            if previous != status { notifier?(Notice(kind: .problem, title: "YTArr: \(name)", body: String(status.prefix(160)))) }
+            if previous != status { notify(Notice(kind: .problem, title: "YTArr: \(name)", body: String(status.prefix(160)))) }
         } else if status.hasPrefix("OK - "), !status.hasPrefix("OK - nothing new") {
             let n = status.dropFirst(5).split(separator: " ").first.flatMap { Int($0) } ?? 0
-            notifier?(Notice(kind: .downloaded, title: "YTArr: \(name)", body: n == 1 ? "1 new video downloaded" : "\(max(n, 1)) new videos downloaded"))
+            notify(Notice(kind: .downloaded, title: "YTArr: \(name)", body: n == 1 ? "1 new video downloaded" : "\(max(n, 1)) new videos downloaded"))
         }
         await store.mutateSource(id) { if !keepSchedule { $0.lastChecked = Date() }; $0.lastStatus = status; if markInitial { $0.initialSyncDone = true } }
     }
@@ -224,7 +355,8 @@ public actor Engine {
         guard let src = await store.source(id) else { return }
         let st = await store.snapshot()
         currentID = id; currentName = src.name; progress = "Starting..."; cancelled = false; throttled = nil
-        defer { currentID = nil; currentName = nil; progress = "" }
+        currentIsDownload = src.monitorOnly != true; pauseStop = false
+        defer { currentID = nil; currentName = nil; progress = ""; currentIsDownload = false; pauseStop = false }
 
         guard let profile = st.profiles.first(where: { $0.id == src.profileID }) else {
             await finish(id, "Error: profile no longer exists"); return
@@ -250,6 +382,9 @@ public actor Engine {
         if let vol = Self.missingVolume(dest.path) {
             await finish(id, "Error: \(vol) is not mounted - skipped (nothing was written)"); return
         }
+        if let low = Self.lowDisk(dest.path, minGB: st.settings.minFreeGB) {
+            await finish(id, "Error: \(low) - skipped (nothing was downloaded)"); return
+        }
         try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
         let archive = store.archiveURL(for: id)
 
@@ -258,13 +393,12 @@ public actor Engine {
         if !src.initialSyncDone && src.backfillMode == .nothing {
             progress = "Indexing videos (nothing will be downloaded)..."
             appendLog("[\(src.name)] Indexing videos (nothing will be downloaded)...")
-            let r = await listEntries(exe, ArgBuilder.catalogArgs(source: src, settings: st.settings, ffmpegDir: ffmpegDir, playlists: false), noun: "videos")
+            let r = await listAllTabs(exe, src, st.settings, ffmpegDir)
             if cancelled { await finish(id, "Cancelled"); return }
             if let e = r.error { await finish(id, "Error: could not index source: \(e)"); return }
             await store.saveCatalog(id, .videos, r.entries)
-            let lines = r.entries.map { $0.key.lowercased() + " " + $0.id + "\n" }.joined()
-            let existing = (try? String(contentsOf: archive, encoding: .utf8)) ?? ""
-            try? (existing + lines).write(to: archive, atomically: true, encoding: .utf8)
+            await store.appendArchive(id, r.entries)
+            await store.mutateSource(id) { $0.baselinedTabs = Array(r.listed) }
             await finish(id, "Indexed \(r.entries.count) videos - nothing downloaded", markInitial: true)
             return
         }
@@ -293,10 +427,31 @@ public actor Engine {
             await store.mutateSource(id) { $0.initialSyncDone = true }
         }
 
+        // Which tabs may download. The first sync covers every enabled tab (the backfill choice decided what
+        // counts as "had"). On an existing source, a tab that wasn't tracked before (Shorts after unticking
+        // "Skip Shorts") is first marked as had, so its backlog never downloads.
+        var included: Set<String> = Set(src.baselinedTabs ?? []); included.insert("video")
+        let enabledTabs = ArgBuilder.tabs(src).map { $0.section ?? "video" }
+        if !src.initialSyncDone {
+            included = Set(enabledTabs)
+            await store.mutateSource(id) { $0.baselinedTabs = enabledTabs }
+        } else {
+            let missing = enabledTabs.filter { !included.contains($0) }
+            if !missing.isEmpty {
+                progress = "Indexing \(missing.joined(separator: ", ")) (nothing will be downloaded)..."
+                appendLog("[\(src.name)] Indexing new tabs (\(missing.joined(separator: ", "))): nothing will be downloaded")
+                let got = await baselineTabs(exe, src, st.settings, ffmpegDir, sections: Set(missing))
+                if cancelled { await finish(id, "Cancelled"); return }
+                included.formUnion(got)
+                await store.mutateSource(id) { $0.baselinedTabs = Array(included) }
+            }
+        }
+
         progress = "Checking for new videos..."
         appendLog("[\(src.name)] Checking for new videos...")
         let args = ArgBuilder.downloadArgs(source: src, profile: profile, settings: st.settings,
-                                           archive: archive, destination: dest, ffmpegDir: ffmpegDir)
+                                           archive: archive, destination: dest, ffmpegDir: ffmpegDir,
+                                           includeSections: included, rateLimitKBps: policy(st.settings).limitKBps)
         let sink = LineSink()
         let status: Int32
         do {
@@ -313,7 +468,8 @@ public actor Engine {
             if line.hasPrefix("YTARR_DONE\t") {
                 let f = line.components(separatedBy: "\t")
                 if f.count >= 4 {
-                    await store.append(DownloadRecord(date: Date(), sourceName: src.name, videoID: f[1], title: f[2], path: f[3]))
+                    let rec = DownloadRecord(date: Date(), sourceName: src.name, videoID: f[1], title: f[2], path: f[3])
+                    await store.append(rec); await store.appendEpisode(id, rec)
                     done += 1
                     doneIDs.append(f[1]); donePaths.append(f[3])
                     appendLog("  Downloaded: \(f[2])")
@@ -325,6 +481,7 @@ public actor Engine {
 
         await store.markDownloaded(id, ids: doneIDs)
         writeSidecars(paths: donePaths, profile: profile)
+        if !doneIDs.isEmpty { await applyKeepLast(src) }
         if !doneIDs.isEmpty { await notifyServers(src, st.settings) }
         if src.saveChannelCover == true, throttled == nil, !donePaths.isEmpty {
             await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
@@ -348,31 +505,38 @@ public actor Engine {
         let baseline = await store.catalog(id, .videos).isEmpty
         progress = baseline ? "Indexing videos (nothing will be downloaded)..." : "Looking for new videos..."
         appendLog("[\(src.name)] \(progress)")
-        // After the first listing, a channel's newest uploads are enough (it lists newest first).
-        let newest: Int? = (!baseline && src.kind == .channel) ? 100 : nil
-        let r = await listEntries(exe, ArgBuilder.catalogArgs(source: src, settings: settings, ffmpegDir: ffmpegDir,
-                                                              playlists: false, newest: newest), noun: "videos")
-        if cancelled { await finish(id, "Cancelled"); return }
-        if let e = r.error { await finish(id, "Error: could not list videos: \(e)"); return }
 
         if baseline {
+            let r = await listAllTabs(exe, src, settings, ffmpegDir)
+            if cancelled { await finish(id, "Cancelled"); return }
+            if let e = r.error { await finish(id, "Error: could not list videos: \(e)"); return }
             await store.saveCatalog(id, .videos, r.entries)
-            if !src.initialSyncDone {
-                // Mark everything as had, so switching Monitor only off later doesn't download the whole backlog.
-                let archive = store.archiveURL(for: id)
-                let lines = r.entries.map { $0.key.lowercased() + " " + $0.id + "\n" }.joined()
-                let existing = (try? String(contentsOf: archive, encoding: .utf8)) ?? ""
-                try? (existing + lines).write(to: archive, atomically: true, encoding: .utf8)
-            }
+            // Mark everything as had, so switching Monitor only off later doesn't download the whole backlog.
+            if !src.initialSyncDone { await store.appendArchive(id, r.entries) }
+            await store.mutateSource(id) { $0.baselinedTabs = Array(r.listed) }
             await finish(id, "Monitoring - indexed \(r.entries.count) videos", markInitial: true)
             return
         }
 
-        let fresh = await store.mergeNew(id, r.entries)
+        var known = Set(src.baselinedTabs ?? []); known.insert("video")
+        let missing = ArgBuilder.tabs(src).map { $0.section ?? "video" }.filter { !known.contains($0) }
+        if !missing.isEmpty {
+            let got = await baselineTabs(exe, src, settings, ffmpegDir, sections: Set(missing))
+            if cancelled { await finish(id, "Cancelled"); return }
+            known.formUnion(got)
+            await store.mutateSource(id) { $0.baselinedTabs = Array(known) }
+        }
+        // A channel lists newest first, so the newest uploads are enough after the first listing.
+        let newest: Int? = src.kind == .channel ? 100 : nil
+        let r = await listAllTabs(exe, src, settings, ffmpegDir, sections: known, newest: newest)
+        if cancelled { await finish(id, "Cancelled"); return }
+        if let e = r.error { await finish(id, "Error: could not list videos: \(e)"); return }
+
+        let fresh = await store.mergeNew(id, r.entries).filter { $0.ignored != true }
         guard !fresh.isEmpty else { await finish(id, "Monitor - nothing new"); return }
         let n = fresh.count
         let titles = fresh.prefix(3).map(\.title).joined(separator: "; ")
-        notifier?(Notice(kind: .newVideos, title: "YTArr: \(src.name)",
+        notify(Notice(kind: .newVideos, title: "YTArr: \(src.name)",
                          body: (n == 1 ? "1 new video: " : "\(n) new videos: ") + String(titles.prefix(140))))
         await finish(id, "Monitor - \(n) new video\(n == 1 ? "" : "s") (not downloaded)")
     }
@@ -383,6 +547,20 @@ public actor Engine {
     private func writeSidecars(paths: [String], profile: Profile) {
         guard let style = profile.nfoStyle, style != .off else { return }
         for p in paths { NFO.writeSidecar(forVideoAt: p, style: style, keepInfoJSON: profile.writeInfoJSON) }
+    }
+
+    /// Keep-last-N: removes the oldest downloaded videos (and their sidecar files) beyond N. They stay in the
+    /// download archive, so they are never downloaded again.
+    private func applyKeepLast(_ src: Source) async {
+        guard let n = src.keepLast, n > 0 else { return }
+        let eps = await store.episodes(src.id, sourceName: src.name)
+        let plan = Cleanup.plan(eps, keep: n) { FileManager.default.fileExists(atPath: $0) }
+        guard !plan.remove.isEmpty || !plan.gone.isEmpty else { return }
+        for r in plan.remove {
+            for f in Cleanup.files(forVideoAt: r.path) { Cleanup.remove(f) }
+            appendLog("[\(src.name)] Removed old video (keeping the newest \(n)): \(r.title)")
+        }
+        await store.removeEpisodes(src.id, videoIDs: Set((plan.remove + plan.gone).map(\.videoID)))
     }
 
     /// Asks the media servers to rescan the libraries chosen for this source.
@@ -435,7 +613,8 @@ public actor Engine {
     }
 
     /// Runs a `catalogArgs` listing and parses the `YTARR_ENT` lines. `error` is set when nothing usable came back.
-    private func listEntries(_ exe: URL, _ args: [String], noun: String) async -> (entries: [CatalogEntry], error: String?) {
+    private func listEntries(_ exe: URL, _ args: [String], noun: String, section: String? = nil)
+        async -> (entries: [CatalogEntry], error: String?, channelID: String?) {
         let sink = LineSink(), tally = Tally()
         let status: Int32
         do {
@@ -446,10 +625,10 @@ public actor Engine {
                     if n % 25 == 0 { Task { await self?.setProgress("Scanning: \(n) \(noun) found...") } }
                 }
             }
-        } catch { return ([], "could not run yt-dlp: \(error.localizedDescription)") }
-        if cancelled { return ([], "cancelled") }
+        } catch { return ([], "could not run yt-dlp: \(error.localizedDescription)", nil) }
+        if cancelled { return ([], "cancelled", nil) }
 
-        var entries: [CatalogEntry] = [], seen = Set<String>()
+        var entries: [CatalogEntry] = [], seen = Set<String>(), channel: String?
         for line in sink.lines {
             guard line.hasPrefix("YTARR_ENT\t") else {
                 if !line.isEmpty { appendLog("  \(line)") }
@@ -459,13 +638,120 @@ public actor Engine {
             guard f.count >= 6, seen.insert(f[2]).inserted else { continue }
             var url = f[5]
             if (url == "NA" || url.isEmpty) && f[1].hasPrefix("Youtube") { url = "https://www.youtube.com/watch?v=\(f[2])" }
-            entries.append(CatalogEntry(id: f[2], key: f[1], title: f[3] == "NA" ? f[2] : f[3],
-                                        duration: f[4] == "NA" ? "" : f[4], url: url))
+            var e = CatalogEntry(id: f[2], key: f[1], title: f[3] == "NA" ? f[2] : f[3],
+                                 duration: f[4] == "NA" ? "" : f[4], url: url)
+            e.section = section
+            if f.count >= 7, let d = NFO.isoDate(f[6]) { e.date = d; e.dateApprox = true }
+            if channel == nil, f.count >= 8, f[7].hasPrefix("UC") { channel = f[7] }
+            entries.append(e)
         }
         if entries.isEmpty {
-            return ([], sink.lines.last(where: { $0.hasPrefix("ERROR") }) ?? "nothing found (exit \(status))")
+            return ([], sink.lines.last(where: { $0.hasPrefix("ERROR") }) ?? "nothing found (exit \(status))", nil)
         }
-        return (entries, nil)
+        return (entries, nil, channel)
+    }
+
+    /// Lists every tab of a source (or just `sections`). A failure on the Videos tab is fatal; the Shorts and Live tabs
+    /// may legitimately not exist, so they only count as "not listed". `listed` is the set of tabs that were covered.
+    private func listAllTabs(_ exe: URL, _ src: Source, _ settings: Settings, _ ffmpegDir: String?,
+                             sections: Set<String>? = nil, newest: Int? = nil)
+        async -> (entries: [CatalogEntry], error: String?, listed: Set<String>) {
+        var all: [CatalogEntry] = [], seen = Set<String>(), listed = Set<String>(), channel: String?
+        for tab in ArgBuilder.tabs(src) {
+            let sec = tab.section ?? "video"
+            if let sections, !sections.contains(sec) { continue }
+            progress = "Scanning \(sec == "video" ? "videos" : sec == "short" ? "shorts" : "live streams")..."
+            let r = await listEntries(exe, ArgBuilder.catalogArgs(source: src, settings: settings, ffmpegDir: ffmpegDir,
+                                                                  playlists: false, newest: newest, tabURL: tab.url),
+                                      noun: "videos", section: tab.section)
+            if cancelled { return (all, "cancelled", listed) }
+            if let e = r.error {
+                if tab.section == nil { return ([], e, listed) }
+                // No Shorts / Live tab on this channel is fine; anything else is retried on the next check.
+                if e.localizedCaseInsensitiveContains("does not have") { listed.insert(sec) }
+                else { appendLog("[\(src.name)] Couldn't list \(sec): \(e)") }
+                continue
+            }
+            listed.insert(sec)
+            if channel == nil { channel = r.channelID }
+            for e in r.entries where seen.insert(e.id).inserted { all.append(e) }
+        }
+        // Exact dates for the newest videos from the RSS feed (no yt-dlp needed).
+        if settings.fillDates != false, src.url.contains("youtube.com") || src.url.contains("youtu.be") {
+            let cid = src.channelID ?? channel ?? FeedDates.channelID(from: src.url)
+            let pid = src.kind == .channel ? nil : FeedDates.playlistID(from: src.url)
+            let dates = await FeedDates.fetch(channelID: cid, playlistID: pid)
+            for i in all.indices { if let d = dates[all[i].id] { all[i].date = d; all[i].dateApprox = nil } }
+            if let c = channel, src.channelID != c { await store.mutateSource(src.id) { $0.channelID = c } }
+        }
+        return (all, all.isEmpty ? "nothing found" : nil, listed)
+    }
+
+    /// Lists tabs and marks everything on them as already had (catalog + archive). Returns the tabs that worked.
+    private func baselineTabs(_ exe: URL, _ src: Source, _ settings: Settings, _ ffmpegDir: String?,
+                              sections: Set<String>) async -> Set<String> {
+        let r = await listAllTabs(exe, src, settings, ffmpegDir, sections: sections)
+        await store.addEntries(src.id, r.entries)
+        await store.appendArchive(src.id, r.entries)
+        return r.listed
+    }
+
+    /// Slowly looks up exact upload dates (and lengths) for videos that only have a rough or missing one, and the
+    /// "last updated" date of playlists: a few per call, spaced out so YouTube isn't hammered.
+    private func fillSomeDates() async {
+        guard !draining, currentID == nil, jobs.isEmpty, queue.isEmpty else { return }
+        if let p = pausedUntil, p > Date() { return }
+        let st = await store.snapshot()
+        guard st.settings.fillDates != false else { return }
+        let limit = 5
+        var todo: [(UUID, CatalogKind, CatalogEntry)] = []
+        for s in st.sources where todo.count < limit {
+            for e in await store.catalog(s.id, .videos) where e.ignored != true && (e.date == nil || e.dateApprox == true) {
+                todo.append((s.id, .videos, e))
+                if todo.count >= limit { break }
+            }
+        }
+        for s in st.sources where todo.count < limit {
+            for e in await store.catalog(s.id, .playlists) where e.date == nil {
+                todo.append((s.id, .playlists, e))
+                if todo.count >= limit { break }
+            }
+        }
+        guard !todo.isEmpty, let exe = await ytdlp.executable(st.settings) else { return }
+        draining = true
+        defer { draining = false }
+        cancelled = false; throttled = nil
+        let ffmpegDir = ytdlp.ffmpegDirectory()
+        let pause = UInt64(max(st.settings.sleepMinSeconds, 3))
+        let common = ArgBuilder.commonArgs(settings: st.settings, ffmpegDir: ffmpegDir)
+        for (sid, kind, e) in todo {
+            if cancelled { return }
+            let sink = LineSink()
+            let args: [String]
+            if kind == .videos {
+                args = common + ["--skip-download", "--no-warnings", "--print",
+                                 "YTARR_DATE\t%(id)s\t%(upload_date)s\t%(duration_string)s", e.url]
+            } else {
+                args = common + ["--skip-download", "--no-warnings", "-J", "--flat-playlist", "--playlist-items", "1", e.url]
+            }
+            _ = try? await ProcessRunner.run(exe, args, box: box) { sink.add($0) }
+            if let t = sink.lines.compactMap({ Self.throttleReason($0) }).first { startPause(t); return }
+            var found = "", duration = ""
+            if kind == .videos {
+                for l in sink.lines where l.hasPrefix("YTARR_DATE\t") {
+                    let f = l.components(separatedBy: "\t")
+                    if f.count >= 3, let d = NFO.isoDate(f[2]) { found = d }
+                    if f.count >= 4, f[3] != "NA" { duration = f[3] }
+                }
+            } else if let json = sink.lines.first(where: { $0.hasPrefix("{") }),
+                      let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+                      let m = obj["modified_date"] as? String, let d = NFO.isoDate(m) {
+                found = d
+            }
+            if found.isEmpty, e.date != nil { continue }   // keep the rough date rather than blanking it
+            await store.setMeta(sid, kind, [e.id: (found, duration)])
+            try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
+        }
     }
 
     private func runJob(_ job: Job) async {
@@ -476,7 +762,8 @@ public actor Engine {
         guard let src = await store.source(sid) else { return }
         let st = await store.snapshot()
         currentID = sid; currentName = src.name; progress = "Starting..."; cancelled = false; throttled = nil
-        defer { currentID = nil; currentName = nil; progress = "" }
+        currentIsDownload = job.isDownload; pauseStop = false
+        defer { currentID = nil; currentName = nil; progress = ""; currentIsDownload = false; pauseStop = false }
         let tag = "[\(src.name)]"
 
         var exeOpt = await ytdlp.executable(st.settings)
@@ -495,7 +782,14 @@ public actor Engine {
             let noun = playlists ? "playlists" : "videos"
             progress = "Scanning \(noun)..."
             appendLog("\(tag) Scanning \(noun) (nothing will be downloaded)...")
-            let r = await listEntries(exe, ArgBuilder.catalogArgs(source: src, settings: st.settings, ffmpegDir: ffmpegDir, playlists: playlists), noun: noun)
+            let r: (entries: [CatalogEntry], error: String?)
+            if playlists {
+                let l = await listEntries(exe, ArgBuilder.catalogArgs(source: src, settings: st.settings, ffmpegDir: ffmpegDir, playlists: true), noun: noun)
+                r = (l.entries, l.error)
+            } else {
+                let l = await listAllTabs(exe, src, st.settings, ffmpegDir)
+                r = (l.entries, l.error)
+            }
             if let e = r.error { appendLog("\(tag) Scan \(e == "cancelled" ? "cancelled" : "failed: \(e)")"); return }
             await store.saveCatalog(sid, playlists ? .playlists : .videos, r.entries)
             appendLog("\(tag) Found \(r.entries.count) \(noun)")
@@ -523,11 +817,13 @@ public actor Engine {
             let dest = URL(fileURLWithPath: src.destination.isEmpty
                            ? root + "/" + AppPaths.sanitize(profile.name) : AppPaths.expand(src.destination))
             if let vol = Self.missingVolume(dest.path) { appendLog("\(tag) Error: \(vol) is not mounted - nothing downloaded"); return }
+            if let low = Self.lowDisk(dest.path, minGB: st.settings.minFreeGB) { appendLog("\(tag) Error: \(low) - nothing downloaded"); return }
             try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
             progress = "Downloading \(picked.count) selected video(s)..."
             appendLog("\(tag) Downloading \(picked.count) selected video(s)...")
             let args = ArgBuilder.downloadArgs(source: src, profile: profile, settings: st.settings, archive: nil,
-                                               destination: dest, ffmpegDir: ffmpegDir, urls: picked.map(\.url))
+                                               destination: dest, ffmpegDir: ffmpegDir, urls: picked.map(\.url),
+                                               rateLimitKBps: policy(st.settings).limitKBps)
             let sink = LineSink()
             do {
                 try await ProcessRunner.run(exe, args, box: box) { [weak self] line in
@@ -540,12 +836,14 @@ public actor Engine {
             for line in sink.lines where line.hasPrefix("YTARR_DONE\t") {
                 let f = line.components(separatedBy: "\t")
                 guard f.count >= 4 else { continue }
-                await store.append(DownloadRecord(date: Date(), sourceName: src.name, videoID: f[1], title: f[2], path: f[3]))
+                let rec = DownloadRecord(date: Date(), sourceName: src.name, videoID: f[1], title: f[2], path: f[3])
+                await store.append(rec); await store.appendEpisode(sid, rec)
                 doneIDs.append(f[1]); donePaths.append(f[3])
                 appendLog("  Downloaded: \(f[2])")
             }
             await store.markDownloaded(sid, ids: doneIDs)
             writeSidecars(paths: donePaths, profile: profile)
+            if !doneIDs.isEmpty { await applyKeepLast(src) }
             if !doneIDs.isEmpty { await notifyServers(src, st.settings) }
             if src.saveChannelCover == true, throttled == nil, !donePaths.isEmpty {
                 await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
@@ -553,7 +851,7 @@ public actor Engine {
             if let t = throttled { startPause(t) }
             appendLog("\(tag) \(cancelled ? "Cancelled" : throttled != nil ? "Stopped (YouTube throttling)" : "Finished"): \(doneIDs.count) of \(picked.count) downloaded")
             if !doneIDs.isEmpty {
-                notifier?(Notice(kind: .downloaded, title: "YTArr: \(src.name)", body: doneIDs.count == 1 ? "1 video downloaded" : "\(doneIDs.count) videos downloaded"))
+                notify(Notice(kind: .downloaded, title: "YTArr: \(src.name)", body: doneIDs.count == 1 ? "1 video downloaded" : "\(doneIDs.count) videos downloaded"))
             }
         }
     }
@@ -573,5 +871,41 @@ public actor Engine {
                     || line.hasPrefix("[download] Downloading item") || line.hasPrefix("[youtube]") {
             progress = String(line.prefix(160))
         }
+    }
+}
+
+/// "Keep the last N" - which downloaded videos to remove, and which files belong to each.
+public enum Cleanup {
+    /// Newest first by download date. Records whose file is already gone are dropped from the list but don't count toward N.
+    public static func plan(_ episodes: [DownloadRecord], keep: Int, exists: (String) -> Bool) -> (remove: [DownloadRecord], gone: [DownloadRecord]) {
+        var kept = 0
+        var remove: [DownloadRecord] = [], gone: [DownloadRecord] = []
+        for r in episodes.sorted(by: { $0.date > $1.date }) {
+            if !exists(r.path) { gone.append(r); continue }
+            if kept < keep { kept += 1 } else { remove.append(r) }
+        }
+        return (remove, gone)
+    }
+
+    /// The video plus its sidecars (same name, different extension: .nfo, .jpg, .info.json, subtitles).
+    public static func files(forVideoAt path: String) -> [URL] {
+        let url = URL(fileURLWithPath: path)
+        let dir = url.deletingLastPathComponent()
+        let stem = url.deletingPathExtension().lastPathComponent
+        var out = [url]
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        for n in names.sorted() where n.hasPrefix(stem + ".") && n != url.lastPathComponent {
+            out.append(dir.appendingPathComponent(n))
+        }
+        return out
+    }
+
+    /// Moves a file to the Trash when possible (macOS); otherwise deletes it.
+    public static func remove(_ url: URL) {
+        let fm = FileManager.default
+        #if os(macOS)
+        if (try? fm.trashItem(at: url, resultingItemURL: nil)) != nil { return }
+        #endif
+        try? fm.removeItem(at: url)
     }
 }

@@ -30,6 +30,10 @@ public struct CatalogEntry: Codable, Identifiable, Hashable, Sendable {
     public var url: String
     public var downloaded = false
     public var isNew: Bool?        // found by a Monitor-only check and not looked at yet
+    public var section: String?    // nil = regular video; "short" or "live" (a channel's Shorts / Live tabs)
+    public var date: String?       // upload date, yyyy-MM-dd ("" = couldn't be found)
+    public var dateApprox: Bool?   // true while the date is only a rough guess from the channel listing
+    public var ignored: Bool?      // hidden from Browse and never downloaded automatically
 }
 
 /// A media profile: how yt-dlp should fetch and name things (like a Sonarr quality profile).
@@ -115,7 +119,11 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var jellyfinLibraryID: String?
     public var absLibraryID: String?
     public var maxPerCheck: Int?          // nil or 0 = no limit; a cap lets a big backlog trickle in over several checks
+    public var channelID: String?         // YouTube channel id (for the RSS feed), found while scanning
+    public var baselinedTabs: [String]?   // tabs ("video", "short", "live") whose existing videos are already marked as had
+    public var podcastFeed: Bool?         // serve this source's downloads as a podcast RSS feed
     public var monitorOnly: Bool?         // check for new uploads and tell me, but never download automatically (pick videos on Browse)
+    public var keepLast: Int?             // keep only the newest N downloaded videos (nil or 0 = keep all)
     public var saveChannelCover: Bool?    // save the channel picture as cover.jpg in the folder the videos land in
 
     public var nextCheck: Date {
@@ -153,6 +161,20 @@ public struct Settings: Codable, Hashable, Sendable {
     public var lastUpdateCheck: Date?
     public var lastUpdateResult: String = ""
     // Media servers to ask for a library rescan after downloads (optional, so old state files still load).
+    public var feedToken: String?               // secret in podcast feed links (the feeds are the only pages open without sign-in)
+    public var speedLimitKBps: Int?             // standing download speed limit (nil = unlimited)
+    public var schedule: [ScheduleRule]?        // download schedule (pause / limit / full speed by time of day)
+    public var minFreeGB: Int?                  // skip downloads when the destination has less free space (nil = 5, 0 = off)
+    public var fillDates: Bool?                 // look up exact upload dates in the background (nil = on)
+    public var pushService: String?             // "ntfy" | "pushover" | nil = off
+    public var ntfyServer: String?              // blank = https://ntfy.sh
+    public var ntfyTopic: String?
+    public var ntfyToken: String?
+    public var pushoverUserKey: String?
+    public var pushoverAppToken: String?
+    public var pushOnDownload: Bool?            // nil = on
+    public var pushOnNew: Bool?
+    public var pushOnProblem: Bool?
     public var jellyfinURL: String?
     public var jellyfinAPIKey: String?
     public var absURL: String?

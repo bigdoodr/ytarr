@@ -2,17 +2,23 @@ import Foundation
 
 enum Pages {
     // MARK: Sources
-    static func sources(_ st: Store.State, _ status: Engine.Status) -> String {
+    static func sources(_ st: Store.State, _ status: Engine.Status, feedBase: String? = nil) -> String {
         let rows = st.sources.map { s -> String in
             let p = st.profiles.first { $0.id == s.profileID }?.name ?? "(missing)"
             let bad = s.lastStatus.hasPrefix("Error") || s.lastStatus.hasPrefix("Blocked")
             let running = status.running == s.name
+            var feed = ""
+            if s.podcastFeed == true, let base = feedBase {
+                let u = base + s.id.uuidString + "/feed.xml"
+                feed = "<br><small>Podcast feed: <a href=\"" + H.esc(u) + "\" data-u=\"" + H.esc(u)
+                    + "\" onclick=\"var u=this.dataset.u;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){ytToast('Feed link copied')},function(){prompt('Copy this feed link',u)})}else{prompt('Copy this feed link',u)}return false\">copy link</a></small>"
+            }
             return """
-            <tr><td><a href="/sources/\(s.id)">\(H.esc(s.name))</a><br><small>\(H.esc(s.url))</small></td>
+            <tr><td><a href="/sources/\(s.id)">\(H.esc(s.name))</a><br><small>\(H.esc(s.url))</small>\(feed)</td>
             <td>\(H.esc(p))</td><td>\(s.enabled ? "every \(s.intervalMinutes) min" : "<span class=mut>paused</span>")</td>
             <td>\(H.date(s.lastChecked))<br><small>next: \(s.enabled ? H.date(s.nextCheck) : "-")</small></td>
             <td class="\(bad ? "bad" : "")">\(running ? "<b>\(H.esc(status.progress))</b>" : H.esc(s.lastStatus))</td>
-            <td class="row"><a class="btn" href="/sources/\(s.id)/browse">Browse</a><form method="post" action="/sources/\(s.id)/check"><button>Check now</button></form></td></tr>
+            <td><div class="row"><a class="btn" href="/sources/\(s.id)/browse">Browse</a><form method="post" action="/sources/\(s.id)/check"><button>Check now</button></form></div></td></tr>
             """
         }.joined()
         return """
@@ -25,7 +31,8 @@ enum Pages {
     }
 
     // MARK: Browse (Sonarr-style picker)
-    static func browse(_ src: Source, videos: [CatalogEntry], playlists: [CatalogEntry], busy: Bool, progress: String) -> String {
+    static func browse(_ src: Source, videos: [CatalogEntry], playlists: [CatalogEntry], busy: Bool, progress: String,
+                       showIgnored: Bool = false) -> String {
         let id = src.id
         let isChannel = src.kind == .channel
         let busyNote = busy ? "<p><b>\(H.esc(progress))</b> <small>(this page refreshes itself)</small></p>" : ""
@@ -36,44 +43,101 @@ enum Pages {
         } else if playlists.isEmpty {
             plSection = "<h2>Playlists</h2><p class=mut>No playlists scanned yet. Use \"Scan playlists\" above.</p>"
         } else {
-            let rows = playlists.map {
-                "<tr data-t=\"\(H.esc($0.title.lowercased()))\"><td><input type=\"checkbox\" name=\"pl\" value=\"\(H.esc($0.id))\"></td><td>\(H.esc($0.title))<br><small>\(H.esc($0.url))</small></td></tr>"
-            }.joined()
+            var rows = ""
+            let sorted = playlists.enumerated().sorted { x, y in
+                let dx = x.element.date ?? "", dy = y.element.date ?? ""
+                return dx != dy ? dx > dy : x.offset < y.offset
+            }.map(\.element)
+            for pl in sorted {
+                let upd = pl.date ?? ""
+                rows += "<tr data-t=\"" + H.esc(pl.title.lowercased()) + "\"><td><input type=\"checkbox\" name=\"pl\" value=\"" + H.esc(pl.id)
+                    + "\"></td><td>" + H.esc(pl.title) + "<br><small>" + H.esc(pl.url) + "</small></td><td>" + H.esc(upd) + "</td></tr>"
+            }
             plSection = """
             <h2>Playlists (\(playlists.count))</h2>
             <form method="post" action="/sources/\(id)/playlists/add">
             \(pagerControls("pls", submit: "Add selected as sources"))
-            <table id="pls"><tr><th></th><th>Playlist</th></tr>\(rows)</table>
+            <table id="pls"><tr><th></th><th>Playlist</th><th>Last updated</th></tr>\(rows)</table>
             <div class="pg pg-pls"></div>
-            <p><small>Each is added as "Index only", so nothing downloads until you pick videos. It uses this source's profile.</small></p>
+            <p><small>"Last updated" fills in slowly in the background. Each is added as "Index only", so nothing downloads until you pick videos. It uses this source's profile.</small></p>
             </form>
             """
         }
 
-        let vidSection: String
-        if videos.isEmpty {
-            vidSection = "<h2>Videos</h2><p class=mut>No videos listed yet. Use \"Scan videos\" above; nothing is downloaded by scanning.</p>"
-        } else {
-            let have = videos.filter(\.downloaded).count
-            let fresh = videos.filter { $0.isNew == true }.count
-            let rows = videos.map { v in
+        // Newest first by date (undated last); the order the listing came in breaks ties.
+        func byDate(_ l: [CatalogEntry]) -> [CatalogEntry] {
+            l.enumerated().sorted { x, y in
+                let dx = x.element.date ?? "", dy = y.element.date ?? ""
+                return dx != dy ? dx > dy : x.offset < y.offset
+            }.map(\.element)
+        }
+        func dateCell(_ v: CatalogEntry) -> String {
+            guard let d = v.date, !d.isEmpty else { return "" }
+            return v.dateApprox == true ? "~" + d : d
+        }
+        func table(_ tid: String, _ title: String, _ list: [CatalogEntry], empty: String, submit: String,
+                   action: String? = nil, extra: String = "", below: String = "") -> String {
+            if list.isEmpty { return "<h2>\(title)</h2><p class=mut>\(empty)</p>" }
+            let have = list.filter(\.downloaded).count
+            let fresh = list.filter { $0.isNew == true }.count
+            let rows = byDate(list).map { v in
                 """
                 <tr data-t="\(H.esc(v.title.lowercased()))"><td><input type="checkbox" name="v" value="\(H.esc(v.id))"></td>\
-                <td>\(H.esc(v.title))</td><td>\(H.esc(v.duration))</td>\
+                <td>\(H.esc(v.title))</td><td>\(H.esc(v.duration))</td><td>\(dateCell(v))</td>\
                 <td>\(v.downloaded ? "<span class=\"pill ok\">downloaded</span>" : (v.isNew == true ? "<span class=\"pill\">new</span>" : ""))</td></tr>
                 """
             }.joined()
-            vidSection = """
-            <h2>Videos (\(videos.count), \(have) downloaded\(fresh > 0 ? ", \(fresh) new" : ""))</h2>
-            \(fresh > 0 ? "<form method=\"post\" action=\"/sources/\(id)/seen\" style=\"margin-bottom:8px\"><button>Mark all as seen</button></form>" : "")
-            <form method="post" action="/sources/\(id)/download">
-            \(pagerControls("vids", submit: "Download selected"))
-            <table id="vids"><tr><th></th><th>Title</th><th>Length</th><th></th></tr>\(rows)</table>
-            <div class="pg pg-vids"></div>
+            let seen = fresh > 0 && tid == "vids" ? "<form method=\"post\" action=\"/sources/\(id)/seen\" style=\"margin-bottom:8px\"><button>Mark all as seen</button></form>" : ""
+            return """
+            <h2>\(title) (\(list.count), \(have) downloaded\(fresh > 0 ? ", \(fresh) new" : ""))</h2>
+            \(seen)
+            <form method="post" action="\(action ?? "/sources/\(id)/download")">
+            \(pagerControls(tid, submit: submit, extra: extra, below: below))
+            <table id="\(tid)"><tr><th></th><th>Title</th><th>Length</th><th>Date</th><th></th></tr>\(rows)</table>
+            <div class="pg pg-\(tid)"></div>
             </form>
             """
         }
-        let script = (playlists.isEmpty || !isChannel ? "" : "initPager('pls');") + (videos.isEmpty ? "" : "initPager('vids');")
+        let ignoreBtn = "<button formaction=\"/sources/\(id)/ignore\" title=\"Hide these and never download them automatically\">Ignore selected</button>"
+        func backlogBtn(_ sec: String) -> String {
+            "<button formaction=\"/sources/\(id)/download-all/\(sec)\" title=\"Queue every video here that isn't downloaded or ignored (up to 500 per click)\" onclick=\"return confirm('Download everything here that is not downloaded yet (up to 500 at a time, newest first)?')\">Download backlog</button>"
+        }
+        let live = videos.filter { $0.ignored != true }
+        let vids = live.filter { $0.section == nil }
+        let shorts = live.filter { $0.section == "short" }
+        let streams = live.filter { $0.section == "live" }
+        let hidden = videos.filter { $0.ignored == true }
+        var panes: [(key: String, label: String, html: String)] = []
+        panes.append(("vids", "Videos (\(vids.count))", table("vids", "Videos", vids, empty: "No videos listed yet. Use \"Scan videos\" above; nothing is downloaded by scanning.",
+                                                              submit: "Download selected", extra: ignoreBtn, below: backlogBtn("video"))))
+        var tables = vids.isEmpty ? [] : ["vids"]
+        if isChannel && (!src.skipShorts || !shorts.isEmpty) {
+            panes.append(("shorts", "Shorts (\(shorts.count))", table("shorts", "Shorts", shorts, empty: "No Shorts listed yet. Use \"Scan videos\" above.",
+                                                                      submit: "Download selected", extra: ignoreBtn, below: backlogBtn("short"))))
+            if !shorts.isEmpty { tables.append("shorts") }
+        }
+        if isChannel && (!src.skipLive || !streams.isEmpty) {
+            panes.append(("live", "Live (\(streams.count))", table("live", "Live", streams, empty: "No past live streams listed yet. Use \"Scan videos\" above.",
+                                                                   submit: "Download selected", extra: ignoreBtn, below: backlogBtn("live"))))
+            if !streams.isEmpty { tables.append("live") }
+        }
+        if isChannel { panes.append(("pls", "Playlists (\(playlists.count))", plSection)) }
+        if !hidden.isEmpty {
+            panes.append(("ign", "Ignored (\(hidden.count))", table("ign", "Ignored", hidden, empty: "Nothing is ignored.", submit: "Restore selected",
+                                                                     action: "/sources/\(id)/unignore")
+                + "<p><small>Restoring only un-hides a video; it stays marked as had, so download it from its tab if you want it.</small></p>"))
+            tables.append("ign")
+        }
+        var tabBar = "<div class=\"tabs\">"
+        var paneHTML = ""
+        for p in panes {
+            tabBar += "<a href=\"#" + p.key + "\" data-tab=\"" + p.key + "\">" + p.label + "</a>"
+            paneHTML += "<div class=\"pane\" id=\"pane-" + p.key + "\">" + p.html + "</div>"
+        }
+        tabBar += "</div>"
+        let vidSection: String = tabBar + paneHTML
+        var script = playlists.isEmpty || !isChannel ? "" : "initPager('pls');"
+        for t in tables { script += "initPager('" + t + "');" }
 
         return """
         <div class="row"><h1 style="margin:0">\(H.esc(src.name))</h1><span style="flex:1"></span>
@@ -82,20 +146,27 @@ enum Pages {
         \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/scan-playlists\"><button>Scan playlists</button></form>" : "")
         \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/cover\"><button>Refresh channel cover</button></form>" : "")</div>
         <p class="mut">Browse what's available and choose what to download. Scanning only lists titles; it never downloads.</p>
-        \(busyNote)\(plSection)\(vidSection)
-        <script>\(pagerScript)\(script)</script>
+        \(busyNote)
+        <style>.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0;border-bottom:1px solid #8884}.tabs a{padding:8px 14px;border-radius:8px 8px 0 0;text-decoration:none;color:inherit;opacity:.65}.tabs a.on{opacity:1;font-weight:600;border-bottom:3px solid currentColor}.pane{display:none}.pane.on{display:block}.pane>h2{display:none}</style>
+        \(vidSection)
+        <script>\(pagerScript)\(script)
+        (function(){var ids=[].map.call(document.querySelectorAll('.tabs a'),function(a){return a.dataset.tab});
+        function show(){var k=location.hash.slice(1);if(ids.indexOf(k)<0)k=ids[0];
+        ids.forEach(function(i){document.getElementById('pane-'+i).classList.toggle('on',i==k);document.querySelector('.tabs a[data-tab='+i+']').classList.toggle('on',i==k)})}
+        window.addEventListener('hashchange',show);show()})();</script>
         """
     }
 
     /// Filter box, selection helpers and a submit button for a paged table (`id` = table id).
-    private static func pagerControls(_ id: String, submit: String) -> String {
+    private static func pagerControls(_ id: String, submit: String, extra: String = "", below: String = "") -> String {
         """
         <div class="row" style="margin-bottom:6px">
         <input type="text" placeholder="Filter by title" oninput="pagers.\(id).filter(this.value)" style="max-width:320px">
         <button type="button" onclick="pagers.\(id).selectPage(true)">Select page</button>
         <button type="button" onclick="pagers.\(id).selectAll()">Select all matching</button>
         <button type="button" onclick="pagers.\(id).clear()">Clear</button>
-        <button class="p">\(submit)</button></div>
+        <button class="p">\(submit)</button>\(extra)</div>
+        \(below.isEmpty ? "" : "<div style=\"margin:0 0 8px\">" + below + "</div>")
         <div class="pg pg-\(id)"></div>
         """
     }
@@ -167,7 +238,7 @@ enum Pages {
     }
 
     static func sourceForm(_ st: Store.State, _ s: Source?, isNew: Bool,
-                           jellyfin: MediaChoices, audiobookshelf: MediaChoices) -> String {
+                           jellyfin: MediaChoices, audiobookshelf: MediaChoices, feedURL: String? = nil) -> String {
         let src = s ?? Source(name: "", url: "", profileID: st.profiles.first?.id ?? UUID())
         let profiles = st.profiles.map { ($0.id.uuidString, $0.name) }
         let intervals = [(30, "30 minutes"), (60, "1 hour"), (180, "3 hours"), (360, "6 hours"), (720, "12 hours"), (1440, "Daily")]
@@ -184,10 +255,13 @@ enum Pages {
         \(mediaField("Jellyfin library", "jellyfinLibrary", "Jellyfin", current: src.jellyfinLibraryID, jellyfin))
         \(mediaField("Audiobookshelf library", "absLibrary", "Audiobookshelf", current: src.absLibraryID, audiobookshelf))
         \(H.check("Monitor only (no auto-download)", "monitorOnly", src.monitorOnly ?? false))
+        \(H.check("Serve a podcast feed", "podcastFeed", src.podcastFeed ?? false))
+        \(feedURL.map { "<label>Feed link</label><div><input type=\"text\" readonly value=\"" + H.esc($0) + "\" onclick=\"this.select()\"><small>Add this in a podcast app. Anyone with the link can listen, so keep it private. Other devices need network access turned on in the menu bar Settings.</small></div>" } ?? "")
         \(H.select("Check every", "interval", ivOpts, selected: String(src.intervalMinutes)))
         \(H.select("First check", "backfill", [("nothing", "Index only - download nothing, I'll pick videos"), ("fromNow", "Only new videos from now on"), ("latest", "Newest N videos, then new ones"), ("all", "Everything")], selected: src.backfillMode.rawValue))
         \(H.input("N (for 'Newest N')", "count", String(src.backfillCount), type: "number"))
         \(H.input("Max downloads per check", "maxPerCheck", src.maxPerCheck.map(String.init) ?? "", hint: "Blank = no limit. A cap keeps a big backlog from hammering YouTube: the rest follows on later checks (each check then looks through the whole channel, not only the newest videos).", type: "number"))
+        \(H.input("Keep only the newest N videos", "keepLast", src.keepLast.map(String.init) ?? "", hint: "Blank = keep everything. After each download, older videos from this source (and their .nfo, thumbnail and subtitle files) are moved to the Trash. They stay in the download archive, so they are not downloaded again. Changing this does not delete anything until the next download.", type: "number"))
         \(H.check("Save channel picture as cover.jpg", "channelCover", src.saveChannelCover ?? false))
         \(H.check("Skip Shorts", "skipShorts", src.skipShorts))
         \(H.check("Skip live streams", "skipLive", src.skipLive))
@@ -256,19 +330,60 @@ enum Pages {
         }.joined()
         return """
         <h1>Activity</h1>\(now)\(queued)
+        <h2>Downloads</h2>
+        <div class="dl">
+        <div>\(status.downloadsNote.isEmpty ? "Downloads are allowed at full speed." : "<b>" + H.esc(status.downloadsNote) + "</b>")</div>
+        <div class="line">
+        <form method="post" action="/downloads/pause">
+        <select name="m"><option value="15">15 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option><option value="360">6 hours</option><option value="0">Until I resume</option></select>
+        <button>Pause downloads</button></form>
+        <form method="post" action="/downloads/resume"><button class="p">Resume</button></form></div>
+        <div class="line">
+        <form method="post" action="/downloads/limit">
+        <span>Limit to</span><input type="text" name="mb" placeholder="MB/s">
+        <span>for</span><select name="m"><option value="30">30 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option><option value="0">until cleared</option></select>
+        <button>Set limit</button></form>
+        <form method="post" action="/downloads/limit-clear"><button>Clear limit</button></form></div>
+        </div>
+        <p><small>Pausing stops the current download (it picks up where it left off) and holds the queue; listing and Monitor-only checks keep running. A standing limit and a schedule are in Settings.</small></p>
         <h2>Recent downloads</h2>
         \(st.history.isEmpty ? "<p class=mut>Nothing downloaded yet.</p>" : "<table><tr><th>When</th><th>Source</th><th>Video</th></tr>\(rows)</table>")
-        <h2>Log</h2><pre>\(H.esc(log.joined(separator: "\n")))</pre>
+        <h2>Log</h2>
+        <p><small>The activity log is also saved to <code>~/Library/Logs/YTArr/ytarr.log</code> (older entries in <code>ytarr.1.log</code>). Backups and restore: <a href=\"/settings#backup\">Settings, Backup and logs</a>.</small></p>
+        <pre>\(H.esc(log.joined(separator: "\n")))</pre>
         """
     }
 
     // MARK: Settings
+    private static let dayNames = [(2, "Mon"), (3, "Tue"), (4, "Wed"), (5, "Thu"), (6, "Fri"), (7, "Sat"), (1, "Sun")]
+    private static var dayChecks: String {
+        dayNames.map { "<label style=\"display:inline-block;margin-right:10px\"><input type=\"checkbox\" name=\"day\" value=\"\($0.0)\" checked> \($0.1)</label>" }.joined()
+    }
+
+    private static func scheduleTable(_ s: Settings) -> String {
+        let rules = s.schedule ?? []
+        if rules.isEmpty { return "<p class=mut>No schedule entries.</p>" }
+        var rows = ""
+        for r in rules {
+            let days = dayNames.filter { r.days.contains($0.0) }.map(\.1).joined(separator: " ")
+            let what: String
+            switch r.action {
+            case .pause: what = "Pause downloads"
+            case .unlimited: what = "Full speed"
+            case .limit: what = "Limit to " + DownloadSchedule.rateText(r.limitKBps ?? 0)
+            }
+            let time = String(format: "%02d:%02d", r.minute / 60, r.minute % 60)
+            rows += "<tr><td>" + days + "</td><td>" + time + "</td><td>" + what
+                + "</td><td><form method=\"post\" action=\"/schedule/delete\"><input type=\"hidden\" name=\"id\" value=\"" + r.id.uuidString
+                + "\"><button class=\"d\">Delete</button></form></td></tr>"
+        }
+        return "<table><tr><th>Days</th><th>At</th><th>Then</th><th></th></tr>" + rows + "</table>"
+    }
+
     static func settings(_ st: Store.State, _ status: Engine.Status) -> String {
         let s = st.settings
         let ff = status.ffmpegDir.map { "found in \(H.esc($0))" } ?? "<span class=bad>not found - run <code>brew install ffmpeg</code> (needed to merge video/audio and convert audio)</span>"
-        return """
-        <h1>Settings</h1>
-        <p class="mut">The web sign-in (username and password), port and network access are in the YTArr menu bar icon, under Settings...</p>
+        let general = """
         <h2>yt-dlp</h2>
         <p>Version: <b>\(H.esc(status.ytdlpVersion ?? "not installed"))</b> <small>\(H.esc(status.ytdlpPath ?? ""))</small><br>
         ffmpeg: \(ff)<br>
@@ -278,8 +393,10 @@ enum Pages {
         \(status.updating ? "<span class=mut>Working...</span>" : "")</div>
         <h2>General</h2>
         <form class="f" method="post" action="/settings">
+        <input type="hidden" name="section" value="general">
         \(H.input("Library folder", "libraryRoot", s.libraryRoot, hint: "Default download location; each profile gets a subfolder"))
         \(H.check("Update yt-dlp automatically", "autoUpdate", s.autoUpdate))
+        \(H.check("Look up upload dates in the background", "fillDates", s.fillDates != false))
         \(H.input("Check for updates every (hours)", "updateIntervalHours", String(s.updateIntervalHours), type: "number"))
         \(H.select("Update channel", "updateChannel", [("stable", "stable"), ("nightly", "nightly"), ("master", "master")], selected: s.updateChannel))
         \(H.input("Cookies from browser", "cookiesBrowser", s.cookiesBrowser, hint: "safari, chrome, firefox... Helps when YouTube asks to prove you're not a bot"))
@@ -288,15 +405,114 @@ enum Pages {
         \(H.input("Sleep between videos: max (s)", "sleepMax", String(s.sleepMaxSeconds), type: "number"))
         \(H.input("Global extra yt-dlp args", "globalExtraArgs", s.globalExtraArgs))
         \(H.input("yt-dlp path override", "ytdlpPathOverride", s.ytdlpPathOverride, hint: "Blank = managed copy, then Homebrew"))
-        <h2 class="full" style="margin:14px 0 0">Media servers</h2>
-        <p class="full mut" style="margin:0">Optional. After a source downloads something, YTArr asks the server to rescan the library you pick for that source (on the source's page, once connected here).</p>
+        <div class="full row"><button class="p">Save</button></div>
+        </form>
+        <p class="mut">The web sign-in (username and password), port and network access are in the YTArr menu bar icon, under Settings...</p>
+        """
+        let downloads = """
+        <h2>Limits</h2>
+        <form class="f" method="post" action="/settings">
+        <input type="hidden" name="section" value="downloads">
+        \(H.input("Speed limit (MB/s)", "speedLimitMB", s.speedLimitKBps.map { String(format: "%g", Double($0) / 1000) } ?? "", hint: "Blank = unlimited. A schedule or a temporary limit on the Activity page can override it."))
+        \(H.input("Minimum free disk space (GB)", "minFreeGB", String(s.minFreeGB ?? 5), hint: "Downloads are skipped when the download folder has less than this free. 0 turns the check off.", type: "number"))
+        <div class="full row"><button class="p">Save</button></div>
+        </form>
+        <h2>Download schedule</h2>
+        <p class="mut">Like SABnzbd: at a set time on the chosen days, downloads pause, are limited, or go back to full speed, and that stays until the next entry. Times are this Mac's local time. Pausing never stops listing or Monitor-only checks.</p>
+        \(scheduleTable(s))
+        <form class="f" method="post" action="/schedule/add">
+        <label>Days</label><div>\(dayChecks)</div>
+        <label>At</label><div><input type="time" name="time" value="22:00"></div>
+        \(H.select("Then", "action", [("pause", "Pause downloads"), ("limit", "Limit speed"), ("unlimited", "Full speed")], selected: "pause"))
+        \(H.input("Limit (MB/s)", "mb", "", hint: "Only for \"Limit speed\""))
+        <div class="full row"><button class="p">Add entry</button></div>
+        </form>
+        """
+        let media = """
+        <h2>Media servers</h2>
+        <p class="mut">Optional. After a source downloads something, YTArr asks the server to rescan the library you pick for that source (on the source's page, once connected here).</p>
+        <form class="f" method="post" action="/settings">
+        <input type="hidden" name="section" value="media">
         \(H.input("Jellyfin address", "jellyfinURL", s.jellyfinURL ?? "", hint: "e.g. http://mac-mini.local:8096"))
         \(H.input("Jellyfin API key", "jellyfinAPIKey", "", hint: (s.jellyfinAPIKey ?? "").isEmpty ? "Create one in Jellyfin: Dashboard, API Keys" : "A key is saved. Leave blank to keep it.", type: "password"))
         \(H.input("Audiobookshelf address", "absURL", s.absURL ?? "", hint: "e.g. http://mac-mini.local:13378"))
         \(H.input("Audiobookshelf API token", "absAPIToken", "", hint: (s.absAPIToken ?? "").isEmpty ? "A user's API token in Audiobookshelf (an admin user is needed to scan)" : "A token is saved. Leave blank to keep it.", type: "password"))
-        <div class="full row"><button class="p">Save</button></div>
+        <div class="full row"><button class="p">Save</button> <button formaction="/settings/media-test">Test</button></div>
         </form>
-        <form method="post" action="/settings/media-test" style="margin-top:14px"><button>Test saved media server connections</button></form>
+        """
+        let notifications = """
+        <h2>Phone notifications</h2>
+        <p class="mut">Optional. Sends the same alerts as the Mac notifications (new downloads, new videos in Monitor-only sources, problems) to your phone through ntfy (free, ntfy.sh or your own server) or Pushover. Use Test to try the details before saving.</p>
+        <form class="f" method="post" action="/settings">
+        <input type="hidden" name="section" value="notifications">
+        \(H.select("Service", "pushService", [("", "Off"), ("ntfy", "ntfy"), ("pushover", "Pushover")], selected: s.pushService ?? ""))
+        \(H.input("ntfy server", "ntfyServer", s.ntfyServer ?? "", hint: "Blank = https://ntfy.sh"))
+        \(H.input("ntfy topic", "ntfyTopic", s.ntfyTopic ?? "", hint: "Pick a long, hard-to-guess name and subscribe to it in the ntfy app"))
+        \(H.input("ntfy access token", "ntfyToken", "", hint: (s.ntfyToken ?? "").isEmpty ? "Only for protected topics" : "A token is saved. Leave blank to keep it.", type: "password"))
+        \(H.input("Pushover user key", "pushoverUserKey", "", hint: (s.pushoverUserKey ?? "").isEmpty ? "From the Pushover app or website" : "A key is saved. Leave blank to keep it.", type: "password"))
+        \(H.input("Pushover app token", "pushoverAppToken", "", hint: (s.pushoverAppToken ?? "").isEmpty ? "Create an application at pushover.net/apps/build" : "A token is saved. Leave blank to keep it.", type: "password"))
+        \(H.check("Notify when videos are downloaded", "pushOnDownload", s.pushOnDownload != false))
+        \(H.check("Notify about new videos (Monitor only)", "pushOnNew", s.pushOnNew != false))
+        \(H.check("Notify about problems", "pushOnProblem", s.pushOnProblem != false))
+        <div class="full row"><button class="p">Save</button> <button formaction="/settings/push-test">Test</button></div>
+        </form>
+        """
+        let podcast = """
+        <h2>Podcast feeds</h2>
+        <p class="mut">Turn on "Serve a podcast feed" on a source to follow its downloads in a podcast app. The links contain a private key. If one leaks, reset it (every feed link changes). Other devices can only reach a feed when network access is on in the menu bar Settings.</p>
+        <form method="post" action="/settings/feed-token-reset" onsubmit="return confirm('Every feed link will change. Continue?')"><button>Reset feed links</button></form>
+        """
+        let backup = """
+        <h2>Backup and logs</h2>
+        <p><a class="btn" href="/backup">Download backup (.zip)</a>
+        <small>Sources, profiles, settings, history, download archives and browse lists. It includes any media-server keys, so keep it private.</small></p>
+        <form method="post" action="/backup/restore" class="row">
+        <input type="text" name="path" placeholder="Path to a backup .zip, e.g. ~/Downloads/YTArr-backup-2026-11-29.zip" style="min-width:360px">
+        <button>Restore</button></form>
+        <p><small>The activity log is also saved to <code>~/Library/Logs/YTArr/ytarr.log</code> (older entries in <code>ytarr.1.log</code>).</small></p>
+        """
+        let panes: [(String, String, String)] = [
+            ("general", "General", general), ("downloads", "Downloads", downloads),
+            ("media", "Media servers", media), ("notifications", "Notifications", notifications),
+            ("podcast", "Podcast feeds", podcast), ("backup", "Backup and logs", backup),
+        ]
+        var nav = ""
+        var body = ""
+        for (id, title, html) in panes {
+            nav += "<a href=\"#\(id)\" data-p=\"\(id)\">\(title)</a>"
+            body += "<section class=\"spane\" id=\"sp-\(id)\">\(html)</section>"
+        }
+        return """
+        <style>
+        .slayout{display:flex;gap:28px;align-items:flex-start}
+        .snav{display:flex;flex-direction:column;min-width:170px;position:sticky;top:12px}
+        .snav a{padding:8px 12px;border-radius:6px;text-decoration:none;color:inherit}
+        .snav a:hover{background:rgba(128,128,128,.15)}
+        .snav a.on{background:rgba(128,128,128,.25);font-weight:600}
+        .spane{display:none;flex:1;min-width:0}
+        .spane.on{display:block}
+        .spane h2:first-child{margin-top:0}
+        @media(max-width:700px){.slayout{flex-direction:column;gap:10px}.snav{flex-direction:row;flex-wrap:wrap;position:static}}
+        </style>
+        <h1>Settings</h1>
+        <div class="slayout">
+        <nav class="snav">\(nav)</nav>
+        <div style="flex:1;min-width:0">\(body)</div>
+        </div>
+        <script>
+        (function(){
+          var ids=["general","downloads","media","notifications","podcast","backup"];
+          function show(){
+            var h=(location.hash||"").replace("#","");
+            if(ids.indexOf(h)<0)h="general";
+            ids.forEach(function(i){
+              document.getElementById("sp-"+i).classList.toggle("on",i===h);
+              document.querySelector('.snav a[data-p="'+i+'"]').classList.toggle("on",i===h);
+            });
+          }
+          window.addEventListener("hashchange",show);show();
+        })();
+        </script>
         """
     }
 }
