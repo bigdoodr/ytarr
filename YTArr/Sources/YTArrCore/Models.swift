@@ -180,3 +180,11 @@ public struct Settings: Codable, Hashable, Sendable {
     public var absURL: String?
     public var absAPIToken: String?
 }
+
+
+/// The running app's version, set by the app at launch (the command-line build reports "dev").
+public enum AppInfo {
+    nonisolated(unsafe) public static var version = "dev"
+    nonisolated(unsafe) public static var build = ""
+    public static var display: String { build.isEmpty ? version : "\(version) (\(build))" }
+}

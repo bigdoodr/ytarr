@@ -41,6 +41,8 @@ final class ServerHost {
     var url: URL { URL(string: "http://\(config.bind == "0.0.0.0" ? "localhost" : config.bind):\(config.port)")! }
 
     init() {
+        AppInfo.version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        AppInfo.build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         ServerPrefs.migrateLegacyPassword()
         Notifier.requestAuthorization()
         let lan = ServerPrefs.listenOnLAN
@@ -108,6 +110,7 @@ struct MenuContent: View {
             else if let r = s.running { Text("Downloading: \(r)"); if !s.progress.isEmpty { Text(s.progress) } }
             else { Text("Idle") }
             if !s.queued.isEmpty { Text("Queued: \(s.queued.count)") }
+            Text("YTArr \(AppInfo.display)")
             Text(s.ytdlpVersion.map { "yt-dlp \($0)" } ?? "yt-dlp not installed yet")
             if s.ffmpegDir == nil { Text("Warning: ffmpeg not found (brew install ffmpeg)") }
         }
@@ -160,7 +163,13 @@ final class Updater {
 
     init() {
         let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? ""
+        // Debug builds (run from Xcode) never self-update: Sparkle would replace the build product
+        // Xcode is debugging with the released app, which breaks the build folder and the debugger.
+        #if DEBUG
+        isConfigured = false
+        #else
         isConfigured = !key.isEmpty && !key.hasPrefix("REPLACE")
+        #endif
         controller = SPUStandardUpdaterController(startingUpdater: isConfigured, updaterDelegate: nil, userDriverDelegate: nil)
     }
 

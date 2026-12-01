@@ -6,6 +6,19 @@ A Sonarr/Radarr-style manager for YouTube channels and playlists (and anything e
 
 Add channels and playlists in the browser, pick a media profile for each (best MP4, MP3-only for podcast players, and so on), and YTArr checks them on a schedule and downloads new videos. yt-dlp keeps itself up to date.
 
+## Features
+- **Sources and profiles:** channels, playlists and other yt-dlp sites, each with its own media profile, check interval, filters and destination. Choose what the first check does: index only, new videos only, the newest N, or everything.
+- **Monitor only:** get told about new uploads and download only the videos you pick on Browse.
+- **Browse:** tabs for Videos, Shorts, Live, Playlists and Ignored, with dates and lengths. Download single videos or a tab's whole backlog, and hide videos you never want.
+- **Download controls:** pause, a temporary or standing speed limit, and a weekly schedule (pause, limit or full speed by time of day), from the Activity page or the menu bar. A free-disk-space guard keeps downloads from filling the drive.
+- **Keep the newest N:** optionally trim each source to its newest N downloads. Older ones go to the Trash and are not downloaded again.
+- **Notifications:** Mac notifications, plus optional phone alerts through [ntfy](https://ntfy.sh) or Pushover, with a Test button before you save.
+- **Library tools:** Jellyfin and Audiobookshelf rescans, `.nfo` sidecars, thumbnails and channel covers.
+- **Podcast feed (optional, off by default):** serve a source's downloads as a podcast RSS feed. The links contain a private key and use plain HTTP, and other devices can reach them only if you turn on network access in the menu bar and make the Mac reachable yourself. If you already run a podcast or audiobook server, you may not need this.
+- **Housekeeping:** backup and restore of your sources and settings, an activity log saved to `~/Library/Logs/YTArr/`, and automatic yt-dlp updates.
+- **Updates:** YTArr checks for new releases itself (Sparkle). Use "Check for YTArr Updates..." in the menu bar.
+
+## Layout
 - `ytarr.xcodeproj` and `MyApp/`: the menu-bar app (SwiftUI, macOS 14+)
 - `YTArr/`: the Swift package with the engine, web server (Hummingbird) and tests. See [YTArr/README.md](YTArr/README.md) for concepts, Settings, security notes and prerequisites.
 
@@ -14,7 +27,8 @@ Grab the notarized `YTArr.zip` from [Releases](../../releases), drag the app to 
 
 ## Build
 1. `brew install ffmpeg` (and `deno` if YouTube extraction asks for a JavaScript runtime).
-2. Open `ytarr.xcodeproj` in Xcode, set your own signing team, and build or archive.
+2. Open `ytarr.xcodeproj` in Xcode, set your own signing team, and build or archive. Swift Package Manager fetches Sparkle on first build.
+   If you fork this, replace `SUPublicEDKey` and `SUFeedURL` in `ytarr-Info.plist` with your own (see [RELEASING.md](RELEASING.md)); releases are published only by the tag workflow.
 3. Tests: `cd YTArr && swift test`.
 
 Distributed outside the App Store (Developer ID + notarization): a yt-dlp front end isn't App Store material, and the app runs unsandboxed.

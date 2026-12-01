@@ -82,6 +82,10 @@ private func Self_mbToKBps(_ s: String) -> Int? {
     return max(1, Int((mb * 1000).rounded()))
 }
 private func redirect(_ to: String) -> Response { Response(status: .seeOther, headers: [.location: to]) }
+private func jsonString(_ v: String) -> String {
+    guard let d = try? JSONEncoder().encode(v), let t = String(data: d, encoding: .utf8) else { return "\"\"" }
+    return t
+}
 private func notFound() -> Response { html("<h1>Not found</h1>", status: .notFound) }
 
 /// Applies the Media servers form to settings. Keys are never sent back to the browser, so a blank key field means "keep the saved one".
@@ -252,11 +256,21 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     router.get("/sources/:id/browse") { request, ctx in
         guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
         let status = await engine.status()
-        let busy = status.running == s.name
-        return html(H.page(s.name, active: "sources", status: status, refresh: busy,
+        let busy = status.running == s.name || status.queued.contains(s.name)
+        return html(H.page(s.name, active: "sources", status: status,
                            Pages.browse(s, videos: await store.catalog(id, .videos), playlists: await store.catalog(id, .playlists),
                                         busy: busy, progress: status.progress,
                                         showIgnored: request.uri.query?.contains("ignored=1") == true)))
+    }
+    router.get("/sources/:id/browse-status") { _, ctx in
+        guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
+        let status = await engine.status()
+        let busy = status.running == s.name || status.queued.contains(s.name)
+        let body = "{\"busy\":\(busy),\"progress\":" + jsonString(status.running == s.name ? status.progress : "") + "}"
+        var headers = HTTPFields()
+        headers[.contentType] = "application/json"
+        headers[.cacheControl] = "no-store"
+        return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(string: body)))
     }
     router.post("/sources/:id/ignore") { request, ctx in
         guard let id = uuid(ctx) else { return notFound() }

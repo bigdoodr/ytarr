@@ -50,7 +50,7 @@ enum H {
         else if let r = status.running { state = "Running: \(esc(r))" }
         else { state = "Idle" }
         let dl = status.downloadsNote.isEmpty ? "" : " &middot; <a href=\"/activity\"><b>\(esc(status.downloadsNote))</b></a>"
-        let ver = status.ytdlpVersion.map { "yt-dlp \(esc($0))" } ?? "yt-dlp not installed"
+        let ver = "YTArr \(esc(AppInfo.version)) &middot; " + (status.ytdlpVersion.map { "yt-dlp \(esc($0))" } ?? "yt-dlp not installed")
         return """
         <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         \(refresh ? "<meta http-equiv=\"refresh\" content=\"5\">" : "")

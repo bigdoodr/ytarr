@@ -1,8 +1,10 @@
-# YTArr 1.2
+# YTArr 1.2.1
 
 A native macOS menu-bar app that watches YouTube channels and playlists (and other sites yt-dlp supports) and downloads new videos on a schedule, managed from a web UI.
 
 ## Highlights
+- New in 1.2.1: the Browse page stays on your tab (and page) across scans, hide/restore and reloads; scans show a status line, a busy Scan button and a dot on the tab being scanned.
+- New in 1.2.1: the running version shows in the menu-bar menu, the web header and Settings.
 - Add channels and playlists in the browser; per-source media profiles (MP4, MKV, MP3, M4A, fully editable).
 - First check can be Index only, new videos only, newest N, or everything. Browse a source and download only the videos you pick.
 - Option to "Monitor-only" to let you choose to download or not.

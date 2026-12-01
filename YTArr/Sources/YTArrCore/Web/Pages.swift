@@ -35,7 +35,8 @@ enum Pages {
                        showIgnored: Bool = false) -> String {
         let id = src.id
         let isChannel = src.kind == .channel
-        let busyNote = busy ? "<p><b>\(H.esc(progress))</b> <small>(this page refreshes itself)</small></p>" : ""
+        let plScanForm = !isChannel ? "" : "<form method=\"post\" action=\"/sources/\(id)/scan-playlists\" data-busy=\"Scanning...\"><button id=\"plbtn\"" + (busy ? " disabled" : "") + ">Scan playlists</button></form>"
+        let busyNote = "<p id=\"scanline\" class=\"scanline\"" + (busy ? "" : " hidden") + "><span class=\"dot\"></span> <b id=\"scantext\">" + H.esc(progress.isEmpty ? "Working..." : progress) + "</b></p>"
 
         let plSection: String
         if !isChannel {
@@ -142,18 +143,37 @@ enum Pages {
         return """
         <div class="row"><h1 style="margin:0">\(H.esc(src.name))</h1><span style="flex:1"></span>
         <a class="btn" href="/sources/\(id)">Settings</a>
-        <form method="post" action="/sources/\(id)/scan"><button>Scan videos</button></form>
-        \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/scan-playlists\"><button>Scan playlists</button></form>" : "")
+        <form method="post" action="/sources/\(id)/scan" data-busy="Scanning..."><button id="scanbtn"\(busy ? " disabled" : "")>\(busy ? "Scanning..." : "Scan videos")</button></form>
+        \(plScanForm)
         \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/cover\"><button>Refresh channel cover</button></form>" : "")</div>
         <p class="mut">Browse what's available and choose what to download. Scanning only lists titles; it never downloads.</p>
         \(busyNote)
-        <style>.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0;border-bottom:1px solid #8884}.tabs a{padding:8px 14px;border-radius:8px 8px 0 0;text-decoration:none;color:inherit;opacity:.65}.tabs a.on{opacity:1;font-weight:600;border-bottom:3px solid currentColor}.pane{display:none}.pane.on{display:block}.pane>h2{display:none}</style>
+        <style>.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0;border-bottom:1px solid #8884}.tabs a{padding:8px 14px;border-radius:8px 8px 0 0;text-decoration:none;color:inherit;opacity:.65}.tabs a.on{opacity:1;font-weight:600;border-bottom:3px solid currentColor}.pane{display:none}.pane.on{display:block}.pane>h2{display:none}.scanline{margin:8px 0;padding:8px 12px;border-radius:8px;background:#8881}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a317;animation:yp 1s infinite}.tabs a.act::after{content:'';display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:#e8a317;animation:yp 1s infinite}@keyframes yp{50%{opacity:.25}}</style>
         \(vidSection)
         <script>\(pagerScript)\(script)
-        (function(){var ids=[].map.call(document.querySelectorAll('.tabs a'),function(a){return a.dataset.tab});
-        function show(){var k=location.hash.slice(1);if(ids.indexOf(k)<0)k=ids[0];
+        (function(){var SID="\(id)",TK='ytarr.'+SID+'.tab';
+        var ids=[].map.call(document.querySelectorAll('.tabs a'),function(a){return a.dataset.tab});
+        function show(){var k=location.hash.slice(1);
+        if(ids.indexOf(k)<0){try{k=sessionStorage.getItem(TK)}catch(e){k=null}}
+        if(ids.indexOf(k)<0)k=ids[0];
+        try{sessionStorage.setItem(TK,k)}catch(e){}
         ids.forEach(function(i){document.getElementById('pane-'+i).classList.toggle('on',i==k);document.querySelector('.tabs a[data-tab='+i+']').classList.toggle('on',i==k)})}
-        window.addEventListener('hashchange',show);show()})();</script>
+        window.addEventListener('hashchange',show);show();
+        document.querySelectorAll('form[data-busy]').forEach(function(f){f.addEventListener('submit',function(){var b=f.querySelector('button');b.textContent=f.dataset.busy;setTimeout(function(){b.disabled=true},0)})});
+        var wasBusy=\(busy ? "true" : "false");
+        function paint(d){
+          var line=document.getElementById('scanline');line.hidden=!d.busy;
+          var p=(d.progress||'').toLowerCase(),t=d.busy?(p.indexOf('short')>=0?'shorts':p.indexOf('live')>=0||p.indexOf('stream')>=0?'live':p.indexOf('playlist')>=0?'pls':p.indexOf('scan')>=0||p.indexOf('index')>=0?'vids':''):'';
+          document.getElementById('scantext').textContent=d.progress||(d.busy?'Queued...':'');
+          document.querySelectorAll('.tabs a').forEach(function(a){a.classList.toggle('act',a.dataset.tab==t)});
+          var b=document.getElementById('scanbtn');if(b){b.disabled=d.busy;b.textContent=d.busy?(t=='shorts'?'Scanning Shorts...':t=='live'?'Scanning Live...':t=='pls'?'Scanning...':'Scanning...'):'Scan videos'}
+          var q=document.getElementById('plbtn');if(q)q.disabled=d.busy;
+        }
+        function poll(){fetch('/sources/'+SID+'/browse-status',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+          paint(d);
+          if(wasBusy&&!d.busy){location.reload();return}
+          wasBusy=d.busy;setTimeout(poll,d.busy?2000:4000)}).catch(function(){setTimeout(poll,5000)})}
+        setTimeout(poll,1500)})();</script>
         """
     }
 
@@ -178,7 +198,8 @@ enum Pages {
     function initPager(id){
       var rows=[].slice.call(document.querySelectorAll('#'+id+' tr[data-t]'));
       var key='ytarr.'+id+'.size';
-      var st={size:parseInt(localStorage.getItem(key))||25,page:0,q:'',m:rows};
+      var pk='ytarr.'+location.pathname+'.'+id+'.page',st0=0;try{st0=parseInt(sessionStorage.getItem(pk))||0}catch(e){}
+      var st={size:parseInt(localStorage.getItem(key))||25,page:st0,q:'',m:rows};
       function checked(r){return r.querySelector('input').checked}
       function render(){
         st.m=rows.filter(function(r){return r.dataset.t.indexOf(st.q)>=0});
@@ -193,6 +214,7 @@ enum Pages {
         h+=' &middot; <a href="#" data-go="first">First</a> <a href="#" data-go="prev">Prev</a> Page '+(st.page+1)+' of '+pages+' <a href="#" data-go="next">Next</a> <a href="#" data-go="last">Last</a>';
         h+=' &middot; <b>'+rows.filter(checked).length+'</b> selected';
         document.querySelectorAll('.pg-'+id).forEach(function(el){el.innerHTML=h});
+        try{sessionStorage.setItem(pk,st.page)}catch(e){}
       }
       document.addEventListener('click',function(e){
         var el=e.target.closest('.pg-'+id+' a');
@@ -470,6 +492,8 @@ enum Pages {
         <input type="text" name="path" placeholder="Path to a backup .zip, e.g. ~/Downloads/YTArr-backup-2026-11-29.zip" style="min-width:360px">
         <button>Restore</button></form>
         <p><small>The activity log is also saved to <code>~/Library/Logs/YTArr/ytarr.log</code> (older entries in <code>ytarr.1.log</code>).</small></p>
+        <h2>About</h2>
+        <p>YTArr \(H.esc(AppInfo.display))</p>
         """
         let panes: [(String, String, String)] = [
             ("general", "General", general), ("downloads", "Downloads", downloads),
