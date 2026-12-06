@@ -44,7 +44,9 @@ extension Pages {
         \(H.input("First page number", "firstPage", String(rc.firstPage), hint: "The {page} value of the newest page (usually 1).", type: "number"))
         \(H.input("User agent", "userAgent", rc.userAgent, hint: "Blank = Safari's. Some sites refuse unknown clients."))
         <label>Test with URL</label><div><input type="text" name="testURL" value="\(H.esc(testURL))"><small>A source URL to try the recipe on ({url}); not saved. Testing reads a few pages and downloads nothing.</small></div>
-        <div class="full row"><button class="p">Save</button><button formaction="/recipes/test#results">Test recipe</button><a class="btn" href="/recipes">Cancel</a></div>
+        <div class="full row"><button class="p">Save</button><button formaction="/recipes/test#results" onclick="var b=this;b.textContent='Testing...';document.getElementById('testing').hidden=false;setTimeout(function(){b.disabled=true},0)">Test recipe</button><a class="btn" href="/recipes">Cancel</a></div>
+        <p id="testing" class="full" hidden><span class="tdot"></span> <b>Testing the recipe: reading the listing, an episode page and an older page...</b></p>
+        <style>.tdot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a317;animation:tp 1s infinite}@keyframes tp{50%{opacity:.25}}</style>
         </form>
         \(test.map { testReport($0) } ?? "")
         \(isNew ? "" : inUse ? "<p class=mut>This recipe is used by a source and can't be deleted.</p>" :
