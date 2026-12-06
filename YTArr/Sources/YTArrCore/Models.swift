@@ -134,6 +134,14 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     /// True when a site recipe (not yt-dlp) handles this source.
     public var usesRecipe: Bool { recipeID != nil }
 
+    /// False for sources that never talk to YouTube (site recipes, archive.org searches, other sites yt-dlp supports),
+    /// so they keep running while YouTube downloads are paused by a rate limit or bot check.
+    public var isYouTube: Bool {
+        if usesRecipe { return false }
+        let u = url.lowercased()
+        return u.contains("youtube.com") || u.contains("youtu.be") || u.contains("youtube-nocookie.com")
+    }
+
     public var nextCheck: Date {
         (lastChecked ?? .distantPast).addingTimeInterval(Double(intervalMinutes) * 60)
     }

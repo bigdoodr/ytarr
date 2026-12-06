@@ -66,6 +66,16 @@ final class SonarrArchiveTests: XCTestCase {
         XCTAssertNil(ArchiveSearch.query(from: "https://archive.org/search?query="))
     }
 
+    func testOnlyYouTubeSourcesWaitOutAYouTubePause() {
+        func src(_ u: String) -> Source { Source(name: "s", url: u, profileID: UUID()) }
+        XCTAssertTrue(src("https://www.youtube.com/@someone").isYouTube)
+        XCTAssertTrue(src("https://youtu.be/abc").isYouTube)
+        XCTAssertFalse(src("https://archive.org/search?query=country+hour").isYouTube)
+        XCTAssertFalse(src("https://vimeo.com/channels/x").isYouTube)
+        var r = src("https://www.youtube.com/@someone"); r.recipeID = UUID()
+        XCTAssertFalse(r.isYouTube)
+    }
+
     func testArchiveSearchParse() throws {
         let json = #"""
         {"responseHeader":{},"response":{"numFound":2,"start":0,"docs":[

@@ -201,9 +201,9 @@ public actor Engine {
         await maybeUpdate(force: false)
         let st = await store.snapshot()
         let now = Date()
-        // While waiting out a YouTube limit only site-recipe sources run (they don't talk to YouTube).
+        // While waiting out a YouTube limit only sources that don't talk to YouTube run (site recipes, archive.org, other sites).
         let ytPaused = pausedUntil.map { $0 > now } ?? false
-        for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id && (!ytPaused || s.usesRecipe) {
+        for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id && (!ytPaused || !s.isYouTube) {
             queue.append(s.id)
         }
         Task { await self.drain() }
@@ -218,10 +218,10 @@ public actor Engine {
         defer { draining = false }
         while !jobs.isEmpty || !queue.isEmpty {
             if let until = pausedUntil, until > Date() {
-                // Site-recipe work doesn't touch YouTube, so it keeps going; everything else is dropped.
+                // Work that doesn't touch YouTube keeps going; YouTube work is dropped.
                 var keepQ: [UUID] = [], keepJ: [Job] = []
-                for id in queue { if await store.source(id)?.usesRecipe == true { keepQ.append(id) } }
-                for j in jobs { if await store.source(j.sourceID)?.usesRecipe == true { keepJ.append(j) } }
+                for id in queue { if await store.source(id)?.isYouTube == false { keepQ.append(id) } }
+                for j in jobs { if await store.source(j.sourceID)?.isYouTube == false { keepJ.append(j) } }
                 let dropped = queue.count + jobs.count - keepQ.count - keepJ.count
                 if dropped > 0 {
                     appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests; dropped \(dropped) queued item(s). Scheduled checks resume on their own.")

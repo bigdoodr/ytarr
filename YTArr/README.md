@@ -74,8 +74,8 @@ A **site recipe** (Recipes tab) teaches YTArr to read such a site, and a source 
 Recipe sources download the audio directly (no yt-dlp), name files `<date> - <title>.<ext>`, and write title, album,
 artist (the source's name), date, description and the episode picture into the file with ffmpeg. Everything else works as
 for other sources: First check, Monitor only, Browse, max per check, keep last N, podcast feed, media server rescans and
-notifications. If an episode's page has no audio yet, it is tried again on the next checks (up to 8). Recipe sources keep
-running while YouTube downloads are paused by a rate limit. Recipes are stored in `state.json` only, not in the app.
+notifications. If an episode's page has no audio yet, it is tried again on the next checks (up to 8). Recipe sources (like
+all non-YouTube sources) keep running while YouTube downloads are paused by a rate limit. Recipes are stored in `state.json` only, not in the app.
 
 ## archive.org searches
 Paste an archive.org search link (`https://archive.org/search?query=...`, filters such as media type are kept) as a
@@ -95,9 +95,9 @@ high-confidence matches only; anything else waits on the Match to Sonarr page.
 
 ## YouTube rate limits
 Downloads are paced (a pause between requests and between videos, set in Settings). If YouTube still starts refusing
-("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all work for 60 minutes
+("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all YouTube work for 60 minutes
 (30 for a bot check) instead of failing through every remaining video, which only makes the block last longer.
-The header shows "Paused until ...", the source stays due, and checks resume by themselves. Anything that didn't finish
+The header shows "Paused until ...", the source stays due, and checks resume by themselves. Sources that don't use YouTube (site recipes, archive.org, other sites) keep running. Anything that didn't finish
 isn't marked as downloaded. A browser-cookies setting (Settings) helps with bot checks. The "First check" choice
 only applies once per source: **Everything** downloads the whole channel, so use **Index only** for big channels and
 pick videos on the Browse page.
