@@ -96,6 +96,9 @@ private func applyMediaFields(_ f: Form, _ s: inout Settings) {
     s.absURL = f.str("absURL")
     if !f.str("absAPIToken").isEmpty { s.absAPIToken = f.str("absAPIToken") }
     if s.absURL?.isEmpty == true { s.absAPIToken = nil }
+    s.sonarrURL = f.str("sonarrURL")
+    if !f.str("sonarrAPIKey").isEmpty { s.sonarrAPIKey = f.str("sonarrAPIKey") }
+    if s.sonarrURL?.isEmpty == true { s.sonarrAPIKey = nil }
 }
 
 /// Applies the Phone notifications form to settings (blank secret = keep the saved one).
@@ -178,17 +181,20 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         do { return Pages.MediaChoices(configured: true, libraries: try await fetch(), error: nil) }
         catch { return Pages.MediaChoices(configured: true, libraries: [], error: error.localizedDescription) }
     }
-    @Sendable func mediaChoices() async -> (jellyfin: Pages.MediaChoices, abs: Pages.MediaChoices) {
+    @Sendable func mediaChoices() async -> (jellyfin: Pages.MediaChoices, abs: Pages.MediaChoices, sonarr: Pages.MediaChoices) {
         let s = await store.snapshot().settings
         async let jf = choices(MediaServers.jellyfinConfigured(s)) { try await MediaServers.jellyfinLibraries(s) }
         async let ab = choices(MediaServers.absConfigured(s)) { try await MediaServers.absLibraries(s) }
-        return await (jf, ab)
+        async let so = choices(MediaServers.sonarrConfigured(s)) {
+            try await MediaServers.sonarrSeries(s).map { MediaLibrary(id: String($0.id), name: $0.title, kind: "") }
+        }
+        return await (jf, ab, so)
     }
     router.get("/sources/new") { _, _ in
         let st = await store.snapshot()
         let m = await mediaChoices()
         return html(H.page("Add source", active: "sources", status: await engine.status(),
-                           Pages.sourceForm(st, nil, isNew: true, jellyfin: m.jellyfin, audiobookshelf: m.abs)))
+                           Pages.sourceForm(st, nil, isNew: true, jellyfin: m.jellyfin, audiobookshelf: m.abs, sonarr: m.sonarr)))
     }
     router.get("/sources/:id") { request, ctx in
         guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
@@ -198,7 +204,7 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
             feed = "http://\(request.head.authority ?? "localhost")/feeds/\(await store.feedToken())/\(id.uuidString)/feed.xml"
         }
         return html(H.page(s.name, active: "sources", status: await engine.status(),
-                           Pages.sourceForm(await store.snapshot(), s, isNew: false, jellyfin: m.jellyfin, audiobookshelf: m.abs, feedURL: feed)))
+                           Pages.sourceForm(await store.snapshot(), s, isNew: false, jellyfin: m.jellyfin, audiobookshelf: m.abs, sonarr: m.sonarr, feedURL: feed)))
     }
     @Sendable func apply(_ f: Form, to s: inout Source) {
         s.name = f.str("name"); s.url = f.str("url")
@@ -219,6 +225,9 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         s.enabled = f.bool("enabled")
         s.kind = Source.detectKind(s.url)
         s.recipeID = UUID(uuidString: f.str("recipe"))
+        s.sonarrSeriesID = Int(f.str("sonarrSeries"))
+        s.sonarrShowName = f.str("sonarrShowName").isEmpty ? nil : f.str("sonarrShowName")
+        s.sonarrAuto = f.bool("sonarrAuto")
         if s.name.isEmpty { s.name = s.url }
     }
     router.post("/sources") { request, _ in
@@ -309,6 +318,24 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         guard let id = uuid(ctx) else { return notFound() }
         await engine.findOlder(id, steps: try await form(request).int("steps", default: 12))
         return redirect("/sources/\(id)/browse")
+    }
+    router.get("/sources/:id/sonarr") { _, ctx in
+        guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
+        let body: String
+        do {
+            let plan = try await engine.sonarrPlan(id)
+            body = Pages.sonarrMatch(s, show: plan.show, plan.renames)
+        } catch {
+            body = "<h1>Match to Sonarr</h1><p class=bad>\(H.esc(error.localizedDescription))</p><p><a class=\"btn\" href=\"/sources/\(id)\">Source settings</a></p>"
+        }
+        return html(H.page("Match to Sonarr", active: "sources", status: await engine.status(), body))
+    }
+    router.post("/sources/:id/sonarr") { request, ctx in
+        guard let id = uuid(ctx), let s = await store.source(id) else { return notFound() }
+        let f = try await form(request)
+        let msg = await engine.sonarrApply(id, paths: Set(f.all("p")), importToSonarr: f.bool("import"))
+        return html(H.page("Match to Sonarr", active: "sources", status: await engine.status(),
+                           "<h1>Match to Sonarr: \(H.esc(s.name))</h1><p>\(H.esc(msg))</p><p><a class=\"btn\" href=\"/sources/\(id)/sonarr\">Back to matches</a> <a class=\"btn\" href=\"/sources/\(id)/browse\">Browse</a></p>"))
     }
     router.post("/sources/:id/scan-playlists") { _, ctx in
         guard let id = uuid(ctx) else { return notFound() }
@@ -515,6 +542,12 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
                 out += "<p class=ok>Audiobookshelf: connected. \(libs.count) libraries: \(H.esc(libs.map(\.name).joined(separator: ", ")))</p>"
             } catch { out += "<p class=bad>Audiobookshelf: \(H.esc(error.localizedDescription))</p>" }
         } else { out += "<p class=mut>Audiobookshelf: not configured.</p>" }
+        if MediaServers.sonarrConfigured(s) {
+            do {
+                let list = try await MediaServers.sonarrSeries(s)
+                out += "<p class=ok>Sonarr: connected. \(list.count) series.</p>"
+            } catch { out += "<p class=bad>Sonarr: \(H.esc(error.localizedDescription))</p>" }
+        } else { out += "<p class=mut>Sonarr: not configured.</p>" }
         return html(H.page("Media servers", active: "settings", status: await engine.status(),
                            "<h1>Media servers</h1>\(out)<p><a class=\"btn\" href=\"/settings#media\">Back to Settings</a></p>"))
     }

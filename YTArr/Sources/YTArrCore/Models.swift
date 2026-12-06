@@ -127,6 +127,9 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var saveChannelCover: Bool?    // save the channel picture as cover.jpg in the folder the videos land in
     public var recipeID: UUID?            // a site recipe finds this source's episodes instead of yt-dlp
     public var recipeMisses: [String: Int]? // episodes whose page had no audio yet, and how many checks have tried them
+    public var sonarrSeriesID: Int?       // match downloads to this Sonarr series' episodes ("Match to Sonarr")
+    public var sonarrShowName: String?    // name used in renamed files; nil = the series title in Sonarr
+    public var sonarrAuto: Bool?          // after each download, rename confident matches and ask Sonarr to import them
 
     /// True when a site recipe (not yt-dlp) handles this source.
     public var usesRecipe: Bool { recipeID != nil }
@@ -184,6 +187,8 @@ public struct Settings: Codable, Hashable, Sendable {
     public var jellyfinAPIKey: String?
     public var absURL: String?
     public var absAPIToken: String?
+    public var sonarrURL: String?
+    public var sonarrAPIKey: String?
 }
 
 

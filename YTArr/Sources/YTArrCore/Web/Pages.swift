@@ -147,6 +147,7 @@ enum Pages {
         <form method="post" action="/sources/\(id)/scan" data-busy="Scanning..."><button id="scanbtn"\(busy ? " disabled" : "")>\(busy ? "Scanning..." : "Scan videos")</button></form>
         \(plScanForm)
         \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/cover\"><button>Refresh channel cover</button></form>" : "")
+        \(src.sonarrSeriesID != nil ? "<a class=\"btn\" href=\"/sources/\(id)/sonarr\">Match to Sonarr</a>" : "")
         \(src.usesRecipe ? "<form method=\"post\" action=\"/sources/\(id)/older\" class=\"row\" data-busy=\"Looking...\"><button title=\"Walks the recipe's older pages and lists what it finds here. Nothing downloads until you pick episodes.\">Find older episodes</button><input type=\"number\" name=\"steps\" value=\"12\" min=\"1\" max=\"240\" style=\"width:80px\"><small>pages or months back</small></form>" : "")</div>
         <p class="mut">Browse what's available and choose what to download. Scanning only lists titles; it never downloads.</p>
         \(busyNote)
@@ -247,7 +248,8 @@ enum Pages {
 
     /// Library picker for one media server. Always submits a value (hidden when the list can't be shown),
     /// so saving the form never wipes a library that was chosen earlier.
-    private static func mediaField(_ label: String, _ name: String, _ server: String, current: String?, _ c: MediaChoices) -> String {
+    private static func mediaField(_ label: String, _ name: String, _ server: String, current: String?, _ c: MediaChoices,
+                                   none: String? = nil) -> String {
         let cur = current ?? ""
         let keep = "<input type=\"hidden\" name=\"\(name)\" value=\"\(H.esc(cur))\">"
         if !c.configured {
@@ -256,13 +258,14 @@ enum Pages {
         if let e = c.error {
             return "<label>\(label)</label><div>\(keep)<small class=\"bad\">Couldn't load \(server) libraries: \(H.esc(e))</small></div>"
         }
-        var opts = [("", "Don't notify \(server)")] + c.libraries.map { ($0.id, $0.kind.isEmpty ? $0.name : "\($0.name) (\($0.kind))") }
+        var opts = [("", none ?? "Don't notify \(server)")] + c.libraries.map { ($0.id, $0.kind.isEmpty ? $0.name : "\($0.name) (\($0.kind))") }
         if !cur.isEmpty && !c.libraries.contains(where: { $0.id == cur }) { opts.append((cur, "(no longer on \(server)) \(cur)")) }
         return H.select(label, name, opts, selected: cur)
     }
 
     static func sourceForm(_ st: Store.State, _ s: Source?, isNew: Bool,
-                           jellyfin: MediaChoices, audiobookshelf: MediaChoices, feedURL: String? = nil) -> String {
+                           jellyfin: MediaChoices, audiobookshelf: MediaChoices, sonarr: MediaChoices = MediaChoices(),
+                           feedURL: String? = nil) -> String {
         let src = s ?? Source(name: "", url: "", profileID: st.profiles.first?.id ?? UUID())
         let profiles = st.profiles.map { ($0.id.uuidString, $0.name) }
         let intervals = [(30, "30 minutes"), (60, "1 hour"), (180, "3 hours"), (360, "6 hours"), (720, "12 hours"), (1440, "Daily")]
@@ -273,12 +276,15 @@ enum Pages {
         \(isNew ? "" : "<p><a class=\"btn\" href=\"/sources/\(src.id)/browse\">Browse videos &amp; playlists</a></p>")
         <form class="f" method="post" action="\(action)">
         \(H.input("Name", "name", src.name, hint: "A label for this source"))
-        \(H.input("URL", "url", src.url, hint: "Channel (youtube.com/@name), playlist, or any site yt-dlp supports. With a site recipe: the page the recipe reads ({url}), or blank if the recipe has its own."))
+        \(H.input("URL", "url", src.url, hint: "Channel (youtube.com/@name), playlist, an archive.org search link (archive.org/search?query=...), or any site yt-dlp supports. With a site recipe: the page the recipe reads ({url}), or blank if the recipe has its own."))
         \(H.select("Find episodes with", "recipe", [("", "yt-dlp")] + (st.recipes ?? []).map { ($0.id.uuidString, "Site recipe: " + $0.name) }, selected: src.recipeID?.uuidString ?? ""))
         \(H.select("Profile", "profile", profiles, selected: src.profileID.uuidString))
         \(H.input("Folder", "destination", src.destination, hint: "Where this source's files go. Blank = library root / profile name. Use a full path (or ~/...) to put them anywhere, e.g. a Jellyfin or Audiobookshelf library folder; the profile's file name template adds subfolders inside it."))
         \(mediaField("Jellyfin library", "jellyfinLibrary", "Jellyfin", current: src.jellyfinLibraryID, jellyfin))
         \(mediaField("Audiobookshelf library", "absLibrary", "Audiobookshelf", current: src.absLibraryID, audiobookshelf))
+        \(mediaField("Sonarr series", "sonarrSeries", "Sonarr", current: src.sonarrSeriesID.map(String.init), sonarr, none: "None (don't match to Sonarr)"))
+        \(H.input("Show name for Sonarr", "sonarrShowName", src.sonarrShowName ?? "", hint: "Used in renamed files: Show - S01E02 - Title. Blank = the series title in Sonarr."))
+        \(H.check("Rename and import after each download", "sonarrAuto", src.sonarrAuto ?? false))
         \(H.check("Monitor only (no auto-download)", "monitorOnly", src.monitorOnly ?? false))
         \(H.check("Serve a podcast feed", "podcastFeed", src.podcastFeed ?? false))
         \(feedURL.map { "<label>Feed link</label><div><input type=\"text\" readonly value=\"" + H.esc($0) + "\" onclick=\"this.select()\"><small>Add this in a podcast app. Anyone with the link can listen, so keep it private. Other devices need network access turned on in the menu bar Settings.</small></div>" } ?? "")
@@ -461,6 +467,8 @@ enum Pages {
         \(H.input("Jellyfin address", "jellyfinURL", s.jellyfinURL ?? "", hint: "e.g. http://mac-mini.local:8096"))
         \(H.input("Jellyfin API key", "jellyfinAPIKey", "", hint: (s.jellyfinAPIKey ?? "").isEmpty ? "Create one in Jellyfin: Dashboard, API Keys" : "A key is saved. Leave blank to keep it.", type: "password"))
         \(H.input("Audiobookshelf address", "absURL", s.absURL ?? "", hint: "e.g. http://mac-mini.local:13378"))
+        \(H.input("Sonarr address", "sonarrURL", s.sonarrURL ?? "", hint: "Optional, for Match to Sonarr. e.g. http://mac-mini.local:8989"))
+        \(H.input("Sonarr API key", "sonarrAPIKey", "", hint: (s.sonarrAPIKey ?? "").isEmpty ? "Sonarr: Settings, General, API Key" : "A key is saved. Leave blank to keep it.", type: "password"))
         \(H.input("Audiobookshelf API token", "absAPIToken", "", hint: (s.absAPIToken ?? "").isEmpty ? "A user's API token in Audiobookshelf (an admin user is needed to scan)" : "A token is saved. Leave blank to keep it.", type: "password"))
         <div class="full row"><button class="p">Save</button> <button formaction="/settings/media-test">Test</button></div>
         </form>

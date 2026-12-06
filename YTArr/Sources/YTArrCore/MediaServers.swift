@@ -74,14 +74,16 @@ public enum MediaServers {
 
     // MARK: Plumbing
 
-    private static func send(base: String?, path: String, method: String, headers: [String: String]) async throws -> Data {
+    static func send(base: String?, path: String, method: String, headers: [String: String], body: Data? = nil,
+                     timeout: TimeInterval = 8) async throws -> Data {
         var b = (base ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !b.isEmpty else { throw Failure.notConfigured }
         if !b.contains("://") { b = "http://" + b }
         while b.hasSuffix("/") { b.removeLast() }
         guard let url = URL(string: b + path) else { throw Failure.badURL }
-        var req = URLRequest(url: url, timeoutInterval: 8)   // short: the web UI waits on this when drawing forms
+        var req = URLRequest(url: url, timeoutInterval: timeout)   // short by default: the web UI waits on this when drawing forms
         req.httpMethod = method
+        if let body { req.httpBody = body; req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw Failure.unexpected }

@@ -146,6 +146,17 @@ public actor Store {
         writeEpisodes(id, list)
     }
 
+    /// Follows files that were renamed (e.g. for Sonarr) so the feed, keep-last-N and history still find them.
+    public func renamePaths(_ id: UUID, _ moves: [String: String]) {
+        guard !moves.isEmpty else { return }
+        if var list = readEpisodes(id) {
+            for i in list.indices { if let n = moves[list[i].path] { list[i].path = n } }
+            writeEpisodes(id, list)
+        }
+        for i in state.history.indices { if let n = moves[state.history[i].path] { state.history[i].path = n } }
+        save()
+    }
+
     public func removeEpisodes(_ id: UUID, videoIDs: Set<String>) {
         guard var list = readEpisodes(id) else { return }
         list.removeAll { videoIDs.contains($0.videoID) }
