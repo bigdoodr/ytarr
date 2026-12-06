@@ -8,6 +8,7 @@ public actor Store {
         public var profiles: [Profile] = Profile.builtins
         public var sources: [Source] = []
         public var history: [DownloadRecord] = []
+        public var recipes: [SiteRecipe]? = nil   // optional so state files from before recipes still load
     }
 
     private var state: State
@@ -78,6 +79,28 @@ public actor Store {
         try? FileManager.default.removeItem(at: episodesURL(for: id))
         save()
     }
+    // MARK: Site recipes
+
+    public func recipe(_ id: UUID) -> SiteRecipe? { state.recipes?.first { $0.id == id } }
+    public func upsert(_ r: SiteRecipe) {
+        var list = state.recipes ?? []
+        if let i = list.firstIndex(where: { $0.id == r.id }) { list[i] = r } else { list.append(r) }
+        state.recipes = list; save()
+    }
+    /// Returns false if a source still uses the recipe.
+    public func deleteRecipe(_ id: UUID) -> Bool {
+        if state.sources.contains(where: { $0.recipeID == id }) { return false }
+        state.recipes?.removeAll { $0.id == id }; save(); return true
+    }
+
+    /// The ids in a source's download archive (what counts as "already had").
+    public func archivedIDs(_ id: UUID) -> Set<String> {
+        let text = (try? String(contentsOf: archiveURL(for: id), encoding: .utf8)) ?? ""
+        return Set(text.split(separator: "\n").compactMap { line in
+            line.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init)
+        })
+    }
+
     public func update(settings: Settings) { state.settings = settings; save() }
     public func mutateSettings(_ f: (inout Settings) -> Void) { f(&state.settings); save() }
     public func mutateSource(_ id: UUID, _ f: (inout Source) -> Void) {

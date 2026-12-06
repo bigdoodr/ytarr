@@ -33,8 +33,14 @@ public actor Engine {
         case scanPlaylists(UUID)
         case download(UUID, [String])
         case refreshCover(UUID)
+        case scanOlder(UUID, Int)        // site recipes: walk older listing pages into the catalog
 
         var isDownload: Bool { if case .download = self { return true }; return false }
+        var sourceID: UUID {
+            switch self {
+            case .scanVideos(let i), .scanPlaylists(let i), .download(let i, _), .refreshCover(let i), .scanOlder(let i, _): return i
+            }
+        }
     }
 
     private var queue: [UUID] = []
@@ -116,6 +122,8 @@ public actor Engine {
     public func refreshCover(_ id: UUID) { enqueue(.refreshCover(id)) }
     /// Downloads the chosen catalog videos now, using the source's profile.
     public func download(_ id: UUID, videoIDs: [String]) { if !videoIDs.isEmpty { enqueue(.download(id, videoIDs)) } }
+    /// Site recipe sources: lists older episodes (`steps` pages or months back) into the catalog, without downloading.
+    public func findOlder(_ id: UUID, steps: Int) { enqueue(.scanOlder(id, max(1, min(steps, 240)))) }
 
     private func enqueue(_ job: Job) {
         if !jobs.contains(job) { jobs.append(job) }
@@ -193,11 +201,13 @@ public actor Engine {
         await maybeUpdate(force: false)
         let st = await store.snapshot()
         let now = Date()
-        if let p = pausedUntil, p > now { return }   // wait out the YouTube limit
-        for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id {
+        // While waiting out a YouTube limit only site-recipe sources run (they don't talk to YouTube).
+        let ytPaused = pausedUntil.map { $0 > now } ?? false
+        for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id && (!ytPaused || s.usesRecipe) {
             queue.append(s.id)
         }
         Task { await self.drain() }
+        if ytPaused { return }
         fillTick += 1
         if fillTick % 2 == 0 { Task { await self.fillSomeDates() } }
     }
@@ -208,9 +218,16 @@ public actor Engine {
         defer { draining = false }
         while !jobs.isEmpty || !queue.isEmpty {
             if let until = pausedUntil, until > Date() {
-                appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests; dropped \(queue.count + jobs.count) queued item(s). Scheduled checks resume on their own.")
-                queue.removeAll(); jobs.removeAll()
-                break
+                // Site-recipe work doesn't touch YouTube, so it keeps going; everything else is dropped.
+                var keepQ: [UUID] = [], keepJ: [Job] = []
+                for id in queue { if await store.source(id)?.usesRecipe == true { keepQ.append(id) } }
+                for j in jobs { if await store.source(j.sourceID)?.usesRecipe == true { keepJ.append(j) } }
+                let dropped = queue.count + jobs.count - keepQ.count - keepJ.count
+                if dropped > 0 {
+                    appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests; dropped \(dropped) queued item(s). Scheduled checks resume on their own.")
+                }
+                queue = keepQ; jobs = keepJ
+                if queue.isEmpty && jobs.isEmpty { break }
             }
             // While downloads are paused, only listing work runs; downloads wait in the queue.
             let paused = policy(await store.snapshot().settings).paused
@@ -357,6 +374,8 @@ public actor Engine {
         currentID = id; currentName = src.name; progress = "Starting..."; cancelled = false; throttled = nil
         currentIsDownload = src.monitorOnly != true; pauseStop = false
         defer { currentID = nil; currentName = nil; progress = ""; currentIsDownload = false; pauseStop = false }
+
+        if src.usesRecipe { await runRecipeCheck(src, st); return }
 
         guard let profile = st.profiles.first(where: { $0.id == src.profileID }) else {
             await finish(id, "Error: profile no longer exists"); return
@@ -705,13 +724,13 @@ public actor Engine {
         guard st.settings.fillDates != false else { return }
         let limit = 5
         var todo: [(UUID, CatalogKind, CatalogEntry)] = []
-        for s in st.sources where todo.count < limit {
+        for s in st.sources where todo.count < limit && !s.usesRecipe {
             for e in await store.catalog(s.id, .videos) where e.ignored != true && (e.date == nil || e.dateApprox == true) {
                 todo.append((s.id, .videos, e))
                 if todo.count >= limit { break }
             }
         }
-        for s in st.sources where todo.count < limit {
+        for s in st.sources where todo.count < limit && !s.usesRecipe {
             for e in await store.catalog(s.id, .playlists) where e.date == nil {
                 todo.append((s.id, .playlists, e))
                 if todo.count >= limit { break }
@@ -757,7 +776,7 @@ public actor Engine {
     private func runJob(_ job: Job) async {
         let sid: UUID
         switch job {
-        case .scanVideos(let i), .scanPlaylists(let i), .download(let i, _), .refreshCover(let i): sid = i
+        case .scanVideos(let i), .scanPlaylists(let i), .download(let i, _), .refreshCover(let i), .scanOlder(let i, _): sid = i
         }
         guard let src = await store.source(sid) else { return }
         let st = await store.snapshot()
@@ -765,6 +784,8 @@ public actor Engine {
         currentIsDownload = job.isDownload; pauseStop = false
         defer { currentID = nil; currentName = nil; progress = ""; currentIsDownload = false; pauseStop = false }
         let tag = "[\(src.name)]"
+
+        if src.usesRecipe { await runRecipeJob(job, src, st); return }
 
         var exeOpt = await ytdlp.executable(st.settings)
         if exeOpt == nil {
@@ -793,6 +814,9 @@ public actor Engine {
             if let e = r.error { appendLog("\(tag) Scan \(e == "cancelled" ? "cancelled" : "failed: \(e)")"); return }
             await store.saveCatalog(sid, playlists ? .playlists : .videos, r.entries)
             appendLog("\(tag) Found \(r.entries.count) \(noun)")
+
+        case .scanOlder:
+            appendLog("\(tag) \"Find older episodes\" is only for site recipe sources")
 
         case .refreshCover:
             // Where this source's videos actually are (newest downloads first), else its download folder.
@@ -853,6 +877,230 @@ public actor Engine {
             if !doneIDs.isEmpty {
                 notify(Notice(kind: .downloaded, title: "YTArr: \(src.name)", body: doneIDs.count == 1 ? "1 video downloaded" : "\(doneIDs.count) videos downloaded"))
             }
+        }
+    }
+
+    // MARK: Site recipes (no yt-dlp: listing pages are read and audio downloaded directly)
+
+    private func recipeDestination(_ src: Source, _ st: Store.State) -> URL {
+        let root = AppPaths.expand(st.settings.libraryRoot)
+        let pname = st.profiles.first { $0.id == src.profileID }?.name ?? "Podcasts"
+        return URL(fileURLWithPath: src.destination.isEmpty ? root + "/" + AppPaths.sanitize(pname) : AppPaths.expand(src.destination))
+    }
+
+    /// Reads listing pages and turns the episode links into catalog entries (in page order, no repeats).
+    private func recipeList(_ recipe: SiteRecipe, pages: [String], pattern: String) async -> (entries: [CatalogEntry], error: String?) {
+        let ua = RecipeFetcher.userAgent(recipe)
+        var out: [CatalogEntry] = [], seen = Set<String>(), errors: [String] = []
+        for (i, page) in pages.enumerated() {
+            if cancelled { return (out, "cancelled") }
+            if i > 0 { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+            do {
+                let html = try await RecipeFetcher.fetchText(page, ua: ua)
+                for item in try RecipeEngine.parseListing(html: html, pageURL: page, pattern: pattern, dateFormat: recipe.dateFormat) {
+                    let eid = RecipeEngine.entryID(item.url)
+                    guard seen.insert(eid).inserted else { continue }
+                    var e = CatalogEntry(id: eid, key: "recipe", title: item.title ?? eid, duration: "", url: item.url)
+                    e.date = item.date
+                    out.append(e)
+                }
+            } catch { errors.append(error.localizedDescription) }
+        }
+        if out.isEmpty { return ([], errors.first ?? "no episode links matched the recipe's pattern") }
+        return (out, nil)
+    }
+
+    /// Fetches an episode's page, downloads its audio (every part) and tags it.
+    /// `noMedia` = the page has no audio yet (try again on a later check).
+    private func recipeDownload(_ e: CatalogEntry, recipe: SiteRecipe, src: Source, dest: URL, ffmpegDir: String?)
+        async -> (records: [DownloadRecord], noMedia: Bool, error: String?) {
+        let ua = RecipeFetcher.userAgent(recipe)
+        let ep: RecipeEpisode
+        do {
+            let html = try await RecipeFetcher.fetchText(e.url, ua: ua)
+            ep = try RecipeEngine.parseEpisode(html: html, pageURL: e.url, recipe: recipe)
+        } catch { return ([], false, error.localizedDescription) }
+        guard !ep.media.isEmpty else { return ([], true, nil) }
+        let title = ep.title ?? e.title
+        let date = ep.date ?? e.date
+        var image: Data?
+        if let u = ep.image { image = await RecipeFetcher.fetchData(u, ua: ua) }
+        var recs: [DownloadRecord] = []
+        let n = ep.media.count
+        for (i, m) in ep.media.enumerated() {
+            if cancelled { return (recs, false, "cancelled") }
+            let stem = RecipeEngine.fileStem(title: title, date: date, part: i + 1, parts: n)
+            let file = dest.appendingPathComponent(stem + "." + RecipeFetcher.ext(m))
+            progress = "Downloading \(title)" + (n > 1 ? " (part \(i + 1) of \(n))" : "") + "..."
+            do { try await RecipeFetcher.download(m, to: file, ua: ua) }
+            catch { return (recs, false, error.localizedDescription) }
+            let partTitle = n > 1 ? "\(title) (Part \(i + 1))" : title
+            let tagged = await RecipeFetcher.tag(file, ffmpegDir: ffmpegDir, title: partTitle, album: src.name, date: date,
+                                                 comment: ep.description, track: n > 1 ? i + 1 : nil, image: image)
+            if !tagged { appendLog("  Couldn't write tags to \(file.lastPathComponent) (is ffmpeg installed?)") }
+            recs.append(DownloadRecord(date: Date(), sourceName: src.name, videoID: i == 0 ? e.id : "\(e.id)-part\(i + 1)",
+                                       title: partTitle, path: file.path))
+        }
+        return (recs, false, nil)
+    }
+
+    /// Downloads catalog entries one at a time, then marks what finished as downloaded and had.
+    private func recipeDownloadAll(_ todo: [CatalogEntry], recipe: SiteRecipe, src: Source, st: Store.State)
+        async -> (done: [String], noMedia: [String], errors: [String]) {
+        let dest = recipeDestination(src, st)
+        if let vol = Self.missingVolume(dest.path) { return ([], [], ["\(vol) is not mounted - nothing downloaded"]) }
+        if let low = Self.lowDisk(dest.path, minGB: st.settings.minFreeGB) { return ([], [], [low]) }
+        try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+        let ffmpegDir = ytdlp.ffmpegDirectory()
+        var done: [String] = [], none: [String] = [], errors: [String] = []
+        for (i, e) in todo.enumerated() {
+            if cancelled { break }
+            if i > 0 { try? await Task.sleep(nanoseconds: 2_000_000_000) }   // be gentle with small sites
+            let r = await recipeDownload(e, recipe: recipe, src: src, dest: dest, ffmpegDir: ffmpegDir)
+            for rec in r.records { await store.append(rec); await store.appendEpisode(src.id, rec) }
+            if r.noMedia { none.append(e.id); appendLog("  No audio on the page yet: \(e.title)"); continue }
+            if let err = r.error {
+                if err != "cancelled" { errors.append("\(e.title): \(err)"); appendLog("  Failed: \(e.title): \(err)") }
+                continue
+            }
+            done.append(e.id)
+            appendLog("  Downloaded: \(r.records.first?.title ?? e.title)")
+        }
+        let finished = Set(done)
+        await store.markDownloaded(src.id, ids: done)
+        await store.appendArchive(src.id, todo.filter { finished.contains($0.id) })
+        await store.mutateSource(src.id) { s in
+            var m = s.recipeMisses ?? [:]
+            for x in none { m[x, default: 0] += 1 }
+            for x in done { m[x] = nil }
+            s.recipeMisses = m.isEmpty ? nil : m
+        }
+        if !done.isEmpty { await applyKeepLast(src); await notifyServers(src, st.settings) }
+        return (done, none, errors)
+    }
+
+    /// A scheduled (or "Check now") check of a site recipe source.
+    private func runRecipeCheck(_ src: Source, _ st: Store.State) async {
+        let id = src.id
+        guard let rid = src.recipeID, let recipe = st.recipes?.first(where: { $0.id == rid }) else {
+            await finish(id, "Error: this source's site recipe no longer exists"); return
+        }
+        progress = "Reading the episode list..."
+        appendLog("[\(src.name)] Checking for new episodes (recipe: \(recipe.name))...")
+        let listed = await recipeList(recipe, pages: RecipeEngine.newestPages(recipe, sourceURL: src.url), pattern: recipe.linkPattern)
+        if cancelled { await finish(id, "Cancelled"); return }
+        if let e = listed.error { await finish(id, "Error: \(e)"); return }
+
+        if !src.initialSyncDone {
+            // First check: the "First check" choice decides what counts as already had.
+            await store.saveCatalog(id, .videos, listed.entries)
+            var keep = 0
+            if src.monitorOnly != true {
+                switch src.backfillMode {
+                case .all: keep = listed.entries.count
+                case .latest: keep = max(src.backfillCount, 0)
+                case .fromNow, .nothing: keep = 0
+                }
+            }
+            await store.appendArchive(id, Array(listed.entries.dropFirst(keep)))
+            await store.mutateSource(id) { $0.initialSyncDone = true }
+            if keep == 0 {
+                await finish(id, "Indexed \(listed.entries.count) episodes - nothing downloaded", markInitial: true); return
+            }
+        } else {
+            let fresh = await store.mergeNew(id, listed.entries).filter { $0.ignored != true }
+            if src.monitorOnly == true {
+                // Marked as had, so switching Monitor only off later doesn't download these.
+                await store.appendArchive(id, fresh)
+                guard !fresh.isEmpty else { await finish(id, "Monitor - nothing new"); return }
+                let titles = fresh.prefix(3).map(\.title).joined(separator: "; ")
+                notify(Notice(kind: .newVideos, title: "YTArr: \(src.name)",
+                              body: (fresh.count == 1 ? "1 new episode: " : "\(fresh.count) new episodes: ") + String(titles.prefix(140))))
+                await finish(id, "Monitor - \(fresh.count) new episode\(fresh.count == 1 ? "" : "s") (not downloaded)")
+                return
+            }
+        }
+
+        // Everything listed that isn't had yet. Pages that still have no audio are retried for 8 checks.
+        let archived = await store.archivedIDs(id)
+        let misses = (await store.source(id))?.recipeMisses ?? [:]
+        var todo = await store.catalog(id, .videos).filter {
+            !$0.downloaded && $0.ignored != true && !archived.contains($0.id) && (misses[$0.id] ?? 0) < 8
+        }
+        if let cap = src.maxPerCheck, cap > 0, todo.count > cap { todo = Array(todo.prefix(cap)) }
+        guard !todo.isEmpty else { await finish(id, "OK - nothing new"); return }
+        currentIsDownload = true
+        let res = await recipeDownloadAll(todo, recipe: recipe, src: src, st: st)
+        let waiting = res.noMedia.isEmpty ? "" : " (\(res.noMedia.count) waiting for audio)"
+        let result: String
+        if cancelled && res.done.isEmpty { result = "Cancelled" }
+        else if !res.done.isEmpty { result = "OK - \(res.done.count) new" + waiting + (res.errors.isEmpty ? "" : " (\(res.errors.count) errors)") }
+        else if let e = res.errors.last { result = "Error: " + String(e.prefix(200)) }
+        else { result = "OK - nothing new" + waiting }
+        await finish(id, result)
+    }
+
+    /// Browse-page work for a site recipe source.
+    private func runRecipeJob(_ job: Job, _ src: Source, _ st: Store.State) async {
+        let tag = "[\(src.name)]"
+        guard let rid = src.recipeID, let recipe = st.recipes?.first(where: { $0.id == rid }) else {
+            appendLog("\(tag) Error: this source's site recipe no longer exists"); return
+        }
+        switch job {
+        case .scanVideos:
+            progress = "Reading the episode list..."
+            appendLog("\(tag) Reading the episode list (nothing will be downloaded)...")
+            let r = await recipeList(recipe, pages: RecipeEngine.newestPages(recipe, sourceURL: src.url), pattern: recipe.linkPattern)
+            if let e = r.error { appendLog("\(tag) Scan \(e == "cancelled" ? "cancelled" : "failed: \(e)")"); return }
+            let fresh = await store.mergeNew(src.id, r.entries)
+            appendLog("\(tag) Found \(r.entries.count) episodes (\(fresh.count) not seen before)")
+
+        case .scanOlder(_, let steps):
+            guard RecipeEngine.olderPage(recipe, sourceURL: src.url, step: 0) != nil else {
+                appendLog("\(tag) \(RecipeError.noOlderPages.localizedDescription)"); return
+            }
+            let pattern = recipe.olderLinkPattern.isEmpty ? recipe.linkPattern : recipe.olderLinkPattern
+            let byPage = RecipeEngine.olderUsesPages(recipe)
+            var known = Set(await store.catalog(src.id, .videos).map(\.id))
+            var found: [CatalogEntry] = [], emptyRun = 0
+            appendLog("\(tag) Looking for older episodes (\(steps) \(byPage ? "pages" : "months") back; nothing will be downloaded)...")
+            for step in 0..<steps {
+                if cancelled { break }
+                guard let page = RecipeEngine.olderPage(recipe, sourceURL: src.url, step: step) else { break }
+                progress = "Looking for older episodes: \(byPage ? "page" : "month") \(step + 1) of \(steps), \(found.count) found..."
+                if step > 0 { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+                let r = await recipeList(recipe, pages: [page], pattern: pattern)
+                if r.entries.isEmpty {
+                    // Numbered pages end at the first empty one; months can be empty, so allow a few in a row.
+                    emptyRun += 1
+                    if byPage || emptyRun >= 6 { break }
+                    continue
+                }
+                emptyRun = 0
+                for e in r.entries where known.insert(e.id).inserted { found.append(e) }
+            }
+            // Older episodes never download on their own: they're marked as had until picked on Browse.
+            await store.addEntries(src.id, found)
+            await store.appendArchive(src.id, found)
+            appendLog("\(tag) Found \(found.count) older episode\(found.count == 1 ? "" : "s"); pick them on the Browse page")
+
+        case .download(_, let ids):
+            let wanted = Set(ids)
+            let picked = await store.catalog(src.id, .videos).filter { wanted.contains($0.id) }
+            guard !picked.isEmpty else { appendLog("\(tag) Error: nothing to download (episodes not in the list)"); return }
+            progress = "Downloading \(picked.count) selected episode(s)..."
+            appendLog("\(tag) Downloading \(picked.count) selected episode(s)...")
+            let res = await recipeDownloadAll(picked, recipe: recipe, src: src, st: st)
+            if let e = res.errors.first, res.done.isEmpty, picked.count > 0, res.noMedia.isEmpty { appendLog("\(tag) Error: \(e)") }
+            appendLog("\(tag) \(cancelled ? "Cancelled" : "Finished"): \(res.done.count) of \(picked.count) downloaded"
+                      + (res.noMedia.isEmpty ? "" : ", \(res.noMedia.count) have no audio on their page yet"))
+            if !res.done.isEmpty {
+                notify(Notice(kind: .downloaded, title: "YTArr: \(src.name)",
+                              body: res.done.count == 1 ? "1 episode downloaded" : "\(res.done.count) episodes downloaded"))
+            }
+
+        case .scanPlaylists, .refreshCover:
+            appendLog("\(tag) Not available for site recipe sources")
         }
     }
 
