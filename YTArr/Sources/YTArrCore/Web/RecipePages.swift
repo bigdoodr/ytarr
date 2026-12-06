@@ -44,7 +44,7 @@ extension Pages {
         \(H.input("First page number", "firstPage", String(rc.firstPage), hint: "The {page} value of the newest page (usually 1).", type: "number"))
         \(H.input("User agent", "userAgent", rc.userAgent, hint: "Blank = Safari's. Some sites refuse unknown clients."))
         <label>Test with URL</label><div><input type="text" name="testURL" value="\(H.esc(testURL))"><small>A source URL to try the recipe on ({url}); not saved. Testing reads a few pages and downloads nothing.</small></div>
-        <div class="full row"><button class="p">Save</button><button formaction="/recipes/test">Test recipe</button><a class="btn" href="/recipes">Cancel</a></div>
+        <div class="full row"><button class="p">Save</button><button formaction="/recipes/test#results">Test recipe</button><a class="btn" href="/recipes">Cancel</a></div>
         </form>
         \(test.map { testReport($0) } ?? "")
         \(isNew ? "" : inUse ? "<p class=mut>This recipe is used by a source and can't be deleted.</p>" :
@@ -53,12 +53,12 @@ extension Pages {
     }
 
     static func testReport(_ t: RecipeTestResult) -> String {
-        var s = "<h2>Test results</h2>"
+        var s = "<h2 id=\"results\">Test results</h2>"
         if !t.pages.isEmpty { s += "<p><small>Listing page\(t.pages.count > 1 ? "s" : ""): " + t.pages.map { H.esc($0) }.joined(separator: ", ") + "</small></p>" }
         if let e = t.error { s += "<p class=bad>\(H.esc(e))</p>" }
         if !t.items.isEmpty {
             let rows = t.items.prefix(25).map { i in
-                "<tr><td>\(H.esc(i.title ?? "(no title captured)"))<br><small>\(H.esc(i.url))</small></td><td>\(H.esc(i.date ?? ""))</td><td><small>\(H.esc(RecipeEngine.entryID(i.url)))</small></td></tr>"
+                "<tr><td>\(H.esc(i.title ?? "(no title captured)"))<br><small>\(H.esc(i.url))</small></td><td style=\"white-space:nowrap\">\(H.esc(i.date ?? ""))</td><td><small>\(H.esc(RecipeEngine.entryID(i.url)))</small></td></tr>"
             }.joined()
             s += "<p class=ok>\(t.items.count) episode link\(t.items.count == 1 ? "" : "s") found\(t.items.count > 25 ? " (first 25 shown)" : "").</p>"
             s += "<table><tr><th>Episode</th><th>Date</th><th>Id</th></tr>\(rows)</table>"
