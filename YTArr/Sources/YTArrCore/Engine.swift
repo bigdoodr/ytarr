@@ -922,7 +922,7 @@ public actor Engine {
         } catch { return ([], false, error.localizedDescription) }
         guard !ep.media.isEmpty else { return ([], true, nil) }
         let title = ep.title ?? e.title
-        let date = ep.date ?? e.date
+        let date = e.date ?? ep.date      // a date the listing states beats a guess from the page
         var image: Data?
         if let u = ep.image { image = await RecipeFetcher.fetchData(u, ua: ua) }
         var recs: [DownloadRecord] = []
