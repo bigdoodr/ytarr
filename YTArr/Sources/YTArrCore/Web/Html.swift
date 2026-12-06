@@ -55,7 +55,7 @@ enum H {
         <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         \(refresh ? "<meta http-equiv=\"refresh\" content=\"5\">" : "")
         <title>\(esc(title)) - YTArr</title><style>\(css)</style></head><body>
-        <header><b>YTArr</b>\(nav("sources", "Sources", "/"))\(nav("profiles", "Profiles", "/profiles"))\(nav("activity", "Activity", "/activity"))\(nav("settings", "Settings", "/settings"))
+        <header><b>YTArr</b>\(nav("sources", "Sources", "/"))\(nav("profiles", "Profiles", "/profiles"))\(nav("recipes", "Recipes", "/recipes"))\(nav("activity", "Activity", "/activity"))\(nav("settings", "Settings", "/settings"))
         <span class="r">\(state)\(dl) &middot; \(ver)\(showSignOut ? " &middot; <form class=\"signout\" method=\"post\" action=\"/logout\"><button>Sign out</button></form>" : "")</span></header><main>\(body)</main><div id=\"toast\"></div><script>function ytToast(m){var t=document.getElementById(\"toast\");t.textContent=m;t.className=\"on\";clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.className=\"\"},1800)}</script></body></html>
         """
     }
@@ -114,4 +114,5 @@ struct Form {
     func str(_ k: String) -> String { (values[k] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
     func bool(_ k: String) -> Bool { values[k] != nil }
     func int(_ k: String, default d: Int) -> Int { Int(str(k)) ?? d }
+    mutating func set(_ k: String, _ v: String) { values[k] = v; multi[k] = [v] }
 }

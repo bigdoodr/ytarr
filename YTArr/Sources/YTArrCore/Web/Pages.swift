@@ -4,7 +4,8 @@ enum Pages {
     // MARK: Sources
     static func sources(_ st: Store.State, _ status: Engine.Status, feedBase: String? = nil) -> String {
         let rows = st.sources.map { s -> String in
-            let p = st.profiles.first { $0.id == s.profileID }?.name ?? "(missing)"
+            let p = s.usesRecipe ? "Site recipe: " + (st.recipes?.first { $0.id == s.recipeID }?.name ?? "(missing)")
+                : st.profiles.first { $0.id == s.profileID }?.name ?? "(missing)"
             let bad = s.lastStatus.hasPrefix("Error") || s.lastStatus.hasPrefix("Blocked")
             let running = status.running == s.name
             var feed = ""
@@ -145,7 +146,8 @@ enum Pages {
         <a class="btn" href="/sources/\(id)">Settings</a>
         <form method="post" action="/sources/\(id)/scan" data-busy="Scanning..."><button id="scanbtn"\(busy ? " disabled" : "")>\(busy ? "Scanning..." : "Scan videos")</button></form>
         \(plScanForm)
-        \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/cover\"><button>Refresh channel cover</button></form>" : "")</div>
+        \(isChannel ? "<form method=\"post\" action=\"/sources/\(id)/cover\"><button>Refresh channel cover</button></form>" : "")
+        \(src.usesRecipe ? "<form method=\"post\" action=\"/sources/\(id)/older\" class=\"row\" data-busy=\"Looking...\"><button title=\"Walks the recipe's older pages and lists what it finds here. Nothing downloads until you pick episodes.\">Find older episodes</button><input type=\"number\" name=\"steps\" value=\"12\" min=\"1\" max=\"240\" style=\"width:80px\"><small>pages or months back</small></form>" : "")</div>
         <p class="mut">Browse what's available and choose what to download. Scanning only lists titles; it never downloads.</p>
         \(busyNote)
         <style>.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0;border-bottom:1px solid #8884}.tabs a{padding:8px 14px;border-radius:8px 8px 0 0;text-decoration:none;color:inherit;opacity:.65}.tabs a.on{opacity:1;font-weight:600;border-bottom:3px solid currentColor}.pane{display:none}.pane.on{display:block}.pane>h2{display:none}.scanline{margin:8px 0;padding:8px 12px;border-radius:8px;background:#8881}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a317;animation:yp 1s infinite}.tabs a.act::after{content:'';display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:#e8a317;animation:yp 1s infinite}@keyframes yp{50%{opacity:.25}}</style>
@@ -271,7 +273,8 @@ enum Pages {
         \(isNew ? "" : "<p><a class=\"btn\" href=\"/sources/\(src.id)/browse\">Browse videos &amp; playlists</a></p>")
         <form class="f" method="post" action="\(action)">
         \(H.input("Name", "name", src.name, hint: "A label for this source"))
-        \(H.input("URL", "url", src.url, hint: "Channel (youtube.com/@name), playlist, or any site yt-dlp supports"))
+        \(H.input("URL", "url", src.url, hint: "Channel (youtube.com/@name), playlist, or any site yt-dlp supports. With a site recipe: the page the recipe reads ({url}), or blank if the recipe has its own."))
+        \(H.select("Find episodes with", "recipe", [("", "yt-dlp")] + (st.recipes ?? []).map { ($0.id.uuidString, "Site recipe: " + $0.name) }, selected: src.recipeID?.uuidString ?? ""))
         \(H.select("Profile", "profile", profiles, selected: src.profileID.uuidString))
         \(H.input("Folder", "destination", src.destination, hint: "Where this source's files go. Blank = library root / profile name. Use a full path (or ~/...) to put them anywhere, e.g. a Jellyfin or Audiobookshelf library folder; the profile's file name template adds subfolders inside it."))
         \(mediaField("Jellyfin library", "jellyfinLibrary", "Jellyfin", current: src.jellyfinLibraryID, jellyfin))

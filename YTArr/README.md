@@ -55,6 +55,28 @@ until you tick videos there and press *Download selected*. The first check lists
 uploads after that show as new. Channels are checked by looking at the newest 100 videos. "Mark all as seen" clears the badges.
 Switching a source back to normal makes it download new uploads again (the backlog stays marked as already had).
 
+## Site recipes (pages yt-dlp doesn't handle)
+Some shows only publish their audio on a web page: a page that lists episodes, and an episode page with an audio link.
+A **site recipe** (Recipes tab) teaches YTArr to read such a site, and a source can use a recipe instead of yt-dlp:
+- **Listing page**: the page with the newest episodes. Leave it blank to use each source's own URL, so one recipe
+  serves every source on the same site. Placeholders: `{url}` (the source's URL), `{page}`, `{year}`, `{month}` (08),
+  `{m}` (8), `{monthname}` (august), `{mon}` (aug), `{lastday}`. With a month placeholder a check reads this month's
+  and last month's page.
+- **Episode link pattern**: a regular expression for each episode's link on the listing page. Use a `(?<url>...)` group
+  (or the first group); optional `(?<title>...)` and `(?<date>...)` groups fill in the Browse list.
+- **Audio pattern**: where the audio is on the episode's page (blank = any .mp3/.m4a/.aac/.mp4 link). Tick
+  **Every audio link is a part** for episodes split into several files. **Skip audio matching** drops excerpts.
+- **Older pages**: a `{page}` or month template that **Find older episodes** (on the Browse page) walks back through, to
+  list episodes you missed. Found episodes are only listed; tick them and press *Download selected*.
+- **Test recipe** reads the listing, the first episode's page and an older page and shows what the recipe finds,
+  without downloading anything. Use it after writing a recipe and whenever a site changes its layout.
+
+Recipe sources download the audio directly (no yt-dlp), name files `<date> - <title>.<ext>`, and write title, album,
+artist (the source's name), date, description and the episode picture into the file with ffmpeg. Everything else works as
+for other sources: First check, Monitor only, Browse, max per check, keep last N, podcast feed, media server rescans and
+notifications. If an episode's page has no audio yet, it is tried again on the next checks (up to 8). Recipe sources keep
+running while YouTube downloads are paused by a rate limit. Recipes are stored in `state.json` only, not in the app.
+
 ## YouTube rate limits
 Downloads are paced (a pause between requests and between videos, set in Settings). If YouTube still starts refusing
 ("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all work for 60 minutes

@@ -125,6 +125,11 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var monitorOnly: Bool?         // check for new uploads and tell me, but never download automatically (pick videos on Browse)
     public var keepLast: Int?             // keep only the newest N downloaded videos (nil or 0 = keep all)
     public var saveChannelCover: Bool?    // save the channel picture as cover.jpg in the folder the videos land in
+    public var recipeID: UUID?            // a site recipe finds this source's episodes instead of yt-dlp
+    public var recipeMisses: [String: Int]? // episodes whose page had no audio yet, and how many checks have tried them
+
+    /// True when a site recipe (not yt-dlp) handles this source.
+    public var usesRecipe: Bool { recipeID != nil }
 
     public var nextCheck: Date {
         (lastChecked ?? .distantPast).addingTimeInterval(Double(intervalMinutes) * 60)

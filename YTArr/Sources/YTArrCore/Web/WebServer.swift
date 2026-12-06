@@ -218,13 +218,17 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         s.titleRegex = f.str("titleRegex"); s.extraArgs = f.str("extraArgs")
         s.enabled = f.bool("enabled")
         s.kind = Source.detectKind(s.url)
+        s.recipeID = UUID(uuidString: f.str("recipe"))
         if s.name.isEmpty { s.name = s.url }
     }
     router.post("/sources") { request, _ in
         let f = try await form(request)
-        guard !f.str("url").isEmpty else { return redirect("/sources/new") }
+        // A site recipe with its own listing page needs no URL; everything else does.
+        let recipe = UUID(uuidString: f.str("recipe"))
+        guard !f.str("url").isEmpty || recipe != nil else { return redirect("/sources/new") }
         var s = Source(name: "", url: "", profileID: UUID())
         apply(f, to: &s)
+        if s.name.isEmpty, let r = recipe, let rc = await store.recipe(r) { s.name = rc.name }
         await store.upsert(s)
         await engine.checkNow(s.id)          // first check right away
         // "Index only" sources go straight to the picker; it fills in once the scan finishes.
@@ -301,6 +305,11 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         await engine.scanVideos(id)
         return redirect("/sources/\(id)/browse")
     }
+    router.post("/sources/:id/older") { request, ctx in
+        guard let id = uuid(ctx) else { return notFound() }
+        await engine.findOlder(id, steps: try await form(request).int("steps", default: 12))
+        return redirect("/sources/\(id)/browse")
+    }
     router.post("/sources/:id/scan-playlists") { _, ctx in
         guard let id = uuid(ctx) else { return notFound() }
         await engine.scanPlaylists(id)
@@ -371,6 +380,62 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     router.post("/profiles/:id/delete") { _, ctx in
         if let id = uuid(ctx) { _ = await store.deleteProfile(id) }
         return redirect("/profiles")
+    }
+
+    // ---- Site recipes
+    router.get("/recipes") { _, _ in
+        html(H.page("Recipes", active: "recipes", status: await engine.status(), Pages.recipes(await store.snapshot())))
+    }
+    router.get("/recipes/new") { _, _ in
+        html(H.page("New recipe", active: "recipes", status: await engine.status(), Pages.recipeForm(nil, isNew: true, inUse: false)))
+    }
+    router.get("/recipes/:id") { _, ctx in
+        guard let id = uuid(ctx), let r = await store.recipe(id) else { return notFound() }
+        let used = await store.snapshot().sources.contains { $0.recipeID == id }
+        return html(H.page(r.name, active: "recipes", status: await engine.status(), Pages.recipeForm(r, isNew: false, inUse: used)))
+    }
+    @Sendable func recipeFrom(_ f: Form) -> SiteRecipe {
+        var r = SiteRecipe(id: UUID(uuidString: f.str("id")) ?? UUID(), name: f.str("name"), linkPattern: f.raw("linkPattern"))
+        r.listURL = f.str("listURL"); r.olderURL = f.str("olderURL")
+        r.olderLinkPattern = f.raw("olderLinkPattern"); r.mediaPattern = f.raw("mediaPattern")
+        r.mediaExclude = f.raw("mediaExclude"); r.titleCleanup = f.raw("titleCleanup")
+        r.dateFormat = f.str("dateFormat"); r.userAgent = f.str("userAgent")
+        r.firstPage = f.int("firstPage", default: 1); r.allMedia = f.bool("allMedia")
+        if r.name.isEmpty { r.name = "Untitled recipe" }
+        return r
+    }
+    @Sendable func saveRecipe(_ f: Form, isNew: Bool) async -> Response {
+        let r = recipeFrom(f)
+        if let bad = RecipeEngine.validate(r) {
+            let used = await store.snapshot().sources.contains { $0.recipeID == r.id }
+            return html(H.page("Recipe", active: "recipes", status: await engine.status(),
+                               Pages.recipeForm(r, isNew: isNew, inUse: used, testURL: f.str("testURL"), error: bad)), status: .badRequest)
+        }
+        await store.upsert(r)
+        return redirect("/recipes")
+    }
+    router.post("/recipes") { request, _ in
+        let f = try await form(request)
+        return await saveRecipe(f, isNew: true)
+    }
+    router.post("/recipes/test") { request, _ in
+        let f = try await form(request)
+        let r = recipeFrom(f)
+        let isNew = f.bool("isNew") && !f.str("isNew").isEmpty
+        let used = await store.snapshot().sources.contains { $0.recipeID == r.id }
+        let result = await RecipeFetcher.test(r, sourceURL: f.str("testURL"))
+        return html(H.page("Test recipe", active: "recipes", status: await engine.status(),
+                           Pages.recipeForm(r, isNew: isNew, inUse: used, testURL: f.str("testURL"), test: result)))
+    }
+    router.post("/recipes/:id") { request, ctx in
+        guard let id = uuid(ctx), await store.recipe(id) != nil else { return notFound() }
+        var f = try await form(request)
+        f.set("id", id.uuidString)
+        return await saveRecipe(f, isNew: false)
+    }
+    router.post("/recipes/:id/delete") { _, ctx in
+        if let id = uuid(ctx) { _ = await store.deleteRecipe(id) }
+        return redirect("/recipes")
     }
 
     // ---- Activity
