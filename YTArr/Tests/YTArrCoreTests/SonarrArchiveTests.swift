@@ -76,6 +76,26 @@ final class SonarrArchiveTests: XCTestCase {
         XCTAssertFalse(r.isYouTube)
     }
 
+    func testPickedDownloadsAreHeldThroughAPause() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("hold-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = Store(url: url)
+        let s = Source(name: "S", url: "https://www.youtube.com/@x", profileID: Profile.builtins[0].id)
+        await store.upsert(s)
+        await store.holdDownloads(s.id, ["a", "b"])
+        await store.holdDownloads(s.id, ["b", "c"])
+        await store.holdDownloads(UUID(), ["gone"])   // source no longer exists
+        let again = Store(url: url)                    // survives a restart
+        let n = await again.pendingDownloadCount()
+        XCTAssertEqual(n, 4)
+        let held = await again.takePendingDownloads()
+        XCTAssertEqual(held.count, 1)
+        XCTAssertEqual(held.first?.0, s.id)
+        XCTAssertEqual(held.first?.1, ["a", "b", "c"])
+        let after = await again.takePendingDownloads()
+        XCTAssertTrue(after.isEmpty)
+    }
+
     func testArchiveSearchParse() throws {
         let json = #"""
         {"responseHeader":{},"response":{"numFound":2,"start":0,"docs":[

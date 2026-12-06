@@ -98,7 +98,8 @@ Downloads are paced (a pause between requests and between videos, set in Setting
 ("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all YouTube work for 60 minutes
 (30 for a bot check) instead of failing through every remaining video, which only makes the block last longer.
 The header shows "Paused until ...", the source stays due, and checks resume by themselves. Sources that don't use YouTube (site recipes, archive.org, other sites) keep running. Anything that didn't finish
-isn't marked as downloaded. A browser-cookies setting (Settings) helps with bot checks. The "First check" choice
+isn't marked as downloaded. Videos you picked on the Browse page that hadn't downloaded yet are kept (even across a
+restart) and download by themselves when the pause ends. A browser-cookies setting (Settings) helps with bot checks. The "First check" choice
 only applies once per source: **Everything** downloads the whole channel, so use **Index only** for big channels and
 pick videos on the Browse page.
 

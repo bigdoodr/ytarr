@@ -206,6 +206,13 @@ public actor Engine {
         for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id && (!ytPaused || !s.isYouTube) {
             queue.append(s.id)
         }
+        if !ytPaused {
+            // Picked downloads that were held through a pause (or a restart) go back in the queue.
+            for (sid, ids) in await store.takePendingDownloads() {
+                if !jobs.contains(.download(sid, ids)) { jobs.append(.download(sid, ids)) }
+                appendLog("Resuming \(ids.count) picked download(s) that were held through a pause")
+            }
+        }
         Task { await self.drain() }
         if ytPaused { return }
         fillTick += 1
@@ -218,13 +225,22 @@ public actor Engine {
         defer { draining = false }
         while !jobs.isEmpty || !queue.isEmpty {
             if let until = pausedUntil, until > Date() {
-                // Work that doesn't touch YouTube keeps going; YouTube work is dropped.
-                var keepQ: [UUID] = [], keepJ: [Job] = []
-                for id in queue { if await store.source(id)?.isYouTube == false { keepQ.append(id) } }
-                for j in jobs { if await store.source(j.sourceID)?.isYouTube == false { keepJ.append(j) } }
-                let dropped = queue.count + jobs.count - keepQ.count - keepJ.count
-                if dropped > 0 {
-                    appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests; dropped \(dropped) queued item(s). Scheduled checks resume on their own.")
+                // Work that doesn't touch YouTube keeps going. Picked YouTube downloads are held and resume after
+                // the pause; YouTube checks and scans are dropped (scheduled checks stay due and run again on their own).
+                var keepQ: [UUID] = [], keepJ: [Job] = [], held = 0, dropped = 0
+                for id in queue {
+                    if await store.source(id)?.isYouTube == false { keepQ.append(id) } else { dropped += 1 }
+                }
+                for j in jobs {
+                    if await store.source(j.sourceID)?.isYouTube == false { keepJ.append(j); continue }
+                    if case .download(let sid, let ids) = j { await store.holdDownloads(sid, ids); held += ids.count }
+                    else { dropped += 1 }
+                }
+                if held > 0 || dropped > 0 {
+                    var parts: [String] = []
+                    if held > 0 { parts.append("\(held) picked video(s) will download after the pause") }
+                    if dropped > 0 { parts.append("\(dropped) queued check(s) skipped; scheduled checks run again on their own") }
+                    appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests: " + parts.joined(separator: "; "))
                 }
                 queue = keepQ; jobs = keepJ
                 if queue.isEmpty && jobs.isEmpty { break }
@@ -891,7 +907,14 @@ public actor Engine {
                 await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
             }
             if let t = throttled { startPause(t) }
-            appendLog("\(tag) \(cancelled ? "Cancelled" : throttled != nil ? "Stopped (YouTube throttling)" : "Finished"): \(doneIDs.count) of \(picked.count) downloaded")
+            // Stopped by a YouTube limit or a download pause (not by Cancel): keep the rest for later.
+            let finished = Set(marked.map(\.id))
+            let leftover = picked.filter { !finished.contains($0.id) && !doneIDs.contains($0.id) }.map(\.id)
+            if (throttled != nil || pauseStop) && !leftover.isEmpty {
+                await store.holdDownloads(sid, leftover)
+                appendLog("\(tag) Kept \(leftover.count) picked video(s); they download when the pause ends")
+            }
+            appendLog("\(tag) \(cancelled && !pauseStop ? "Cancelled" : throttled != nil ? "Stopped (YouTube throttling)" : pauseStop ? "Paused" : "Finished"): \(doneIDs.count) of \(picked.count) downloaded")
             if !doneIDs.isEmpty {
                 notify(Notice(kind: .downloaded, title: "YTArr: \(src.name)", body: doneIDs.count == 1 ? "1 video downloaded" : "\(doneIDs.count) videos downloaded"))
             }
@@ -1109,6 +1132,14 @@ public actor Engine {
             progress = "Downloading \(picked.count) selected episode(s)..."
             appendLog("\(tag) Downloading \(picked.count) selected episode(s)...")
             let res = await recipeDownloadAll(picked, recipe: recipe, src: src, st: st)
+            if pauseStop {
+                let settled = Set(res.done + res.noMedia)
+                let leftover = picked.map(\.id).filter { !settled.contains($0) }
+                if !leftover.isEmpty {
+                    await store.holdDownloads(src.id, leftover)
+                    appendLog("\(tag) Kept \(leftover.count) picked episode(s); they download when downloads resume")
+                }
+            }
             if let e = res.errors.first, res.done.isEmpty, picked.count > 0, res.noMedia.isEmpty { appendLog("\(tag) Error: \(e)") }
             appendLog("\(tag) \(cancelled ? "Cancelled" : "Finished"): \(res.done.count) of \(picked.count) downloaded"
                       + (res.noMedia.isEmpty ? "" : ", \(res.noMedia.count) have no audio on their page yet"))
