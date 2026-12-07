@@ -56,7 +56,7 @@ enum H {
         \(refresh ? "<meta http-equiv=\"refresh\" content=\"5\">" : "")
         <title>\(esc(title)) - YTArr</title><style>\(css)</style></head><body>
         <header><b>YTArr</b>\(nav("sources", "Sources", "/"))\(nav("profiles", "Profiles", "/profiles"))\(nav("recipes", "Recipes", "/recipes"))\(nav("activity", "Activity", "/activity"))\(nav("settings", "Settings", "/settings"))
-        <span class="r">\(state)\(dl) &middot; \(ver)\(showSignOut ? " &middot; <form class=\"signout\" method=\"post\" action=\"/logout\"><button>Sign out</button></form>" : "")</span></header><main>\(body)</main><div id=\"toast\"></div><script>function ytToast(m){var t=document.getElementById(\"toast\");t.textContent=m;t.className=\"on\";clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.className=\"\"},1800)}</script></body></html>
+        <span class="r">\(state)\(dl) &middot; \(ver)\(showSignOut ? " &middot; <form class=\"signout\" method=\"post\" action=\"/logout\"><button>Sign out</button></form>" : "")</span></header><main>\(body)</main><div id=\"toast\"></div><script>function ytToast(m){var t=document.getElementById(\"toast\");t.textContent=m;t.className=\"on\";clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.className=\"\"},1800)}function ytTest(b,id){var o=document.getElementById(id);if(!window.fetch||!o)return true;o.innerHTML='<p class=mut>Testing...</p>';b.disabled=true;fetch(b.formAction+'?inline=1',{method:'POST',credentials:'same-origin',body:new URLSearchParams(new FormData(b.form))}).then(function(r){return r.text()}).then(function(t){o.innerHTML=t}).catch(function(e){o.innerHTML='<p class=bad>Test failed: '+e+'</p>'}).then(function(){b.disabled=false});return false}</script></body></html>
         """
     }
 

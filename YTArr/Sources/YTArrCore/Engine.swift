@@ -201,10 +201,17 @@ public actor Engine {
         await maybeUpdate(force: false)
         let st = await store.snapshot()
         let now = Date()
-        // While waiting out a YouTube limit only site-recipe sources run (they don't talk to YouTube).
+        // While waiting out a YouTube limit only sources that don't talk to YouTube run (site recipes, archive.org, other sites).
         let ytPaused = pausedUntil.map { $0 > now } ?? false
-        for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id && (!ytPaused || s.usesRecipe) {
+        for s in st.sources where s.enabled && s.nextCheck <= now && !queue.contains(s.id) && currentID != s.id && (!ytPaused || !s.isYouTube) {
             queue.append(s.id)
+        }
+        if !ytPaused {
+            // Picked downloads that were held through a pause (or a restart) go back in the queue.
+            for (sid, ids) in await store.takePendingDownloads() {
+                if !jobs.contains(.download(sid, ids)) { jobs.append(.download(sid, ids)) }
+                appendLog("Resuming \(ids.count) picked download(s) that were held through a pause")
+            }
         }
         Task { await self.drain() }
         if ytPaused { return }
@@ -218,13 +225,22 @@ public actor Engine {
         defer { draining = false }
         while !jobs.isEmpty || !queue.isEmpty {
             if let until = pausedUntil, until > Date() {
-                // Site-recipe work doesn't touch YouTube, so it keeps going; everything else is dropped.
-                var keepQ: [UUID] = [], keepJ: [Job] = []
-                for id in queue { if await store.source(id)?.usesRecipe == true { keepQ.append(id) } }
-                for j in jobs { if await store.source(j.sourceID)?.usesRecipe == true { keepJ.append(j) } }
-                let dropped = queue.count + jobs.count - keepQ.count - keepJ.count
-                if dropped > 0 {
-                    appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests; dropped \(dropped) queued item(s). Scheduled checks resume on their own.")
+                // Work that doesn't touch YouTube keeps going. Picked YouTube downloads are held and resume after
+                // the pause; YouTube checks and scans are dropped (scheduled checks stay due and run again on their own).
+                var keepQ: [UUID] = [], keepJ: [Job] = [], held = 0, dropped = 0
+                for id in queue {
+                    if await store.source(id)?.isYouTube == false { keepQ.append(id) } else { dropped += 1 }
+                }
+                for j in jobs {
+                    if await store.source(j.sourceID)?.isYouTube == false { keepJ.append(j); continue }
+                    if case .download(let sid, let ids) = j { await store.holdDownloads(sid, ids); held += ids.count }
+                    else { dropped += 1 }
+                }
+                if held > 0 || dropped > 0 {
+                    var parts: [String] = []
+                    if held > 0 { parts.append("\(held) picked video(s) will download after the pause") }
+                    if dropped > 0 { parts.append("\(dropped) queued check(s) skipped; scheduled checks run again on their own") }
+                    appendLog("Paused until \(Self.clock(until)) because YouTube is limiting requests: " + parts.joined(separator: "; "))
                 }
                 queue = keepQ; jobs = keepJ
                 if queue.isEmpty && jobs.isEmpty { break }
@@ -389,6 +405,12 @@ public actor Engine {
         guard let exe = exeOpt else { await finish(id, "Error: yt-dlp is not installed (see Settings)"); return }
         let ffmpegDir = ytdlp.ffmpegDirectory()
 
+        // archive.org searches are listed through archive.org's search API, then downloaded with yt-dlp.
+        if let q = ArchiveSearch.query(from: src.url) {
+            await runArchiveSearchCheck(src, query: q, profile: profile, exe: exe, st: st, ffmpegDir: ffmpegDir)
+            return
+        }
+
         // Monitor only: list new uploads into the catalog and notify; never download.
         if src.monitorOnly == true {
             await runMonitor(src, exe: exe, settings: st.settings, ffmpegDir: ffmpegDir)
@@ -501,6 +523,7 @@ public actor Engine {
         await store.markDownloaded(id, ids: doneIDs)
         writeSidecars(paths: donePaths, profile: profile)
         if !doneIDs.isEmpty { await applyKeepLast(src) }
+        if !doneIDs.isEmpty { await autoSonarr(src, paths: donePaths, settings: st.settings) }
         if !doneIDs.isEmpty { await notifyServers(src, st.settings) }
         if src.saveChannelCover == true, throttled == nil, !donePaths.isEmpty {
             await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
@@ -807,6 +830,13 @@ public actor Engine {
             if playlists {
                 let l = await listEntries(exe, ArgBuilder.catalogArgs(source: src, settings: st.settings, ffmpegDir: ffmpegDir, playlists: true), noun: noun)
                 r = (l.entries, l.error)
+            } else if let q = ArchiveSearch.query(from: src.url) {
+                do {
+                    let all = try await ArchiveSearch.list(query: q)
+                    let fresh = await store.mergeNew(sid, all)
+                    appendLog("\(tag) Found \(all.count) archive.org items (\(fresh.count) not seen before)")
+                } catch { appendLog("\(tag) Scan failed: \(error.localizedDescription)") }
+                return
             } else {
                 let l = await listAllTabs(exe, src, st.settings, ffmpegDir)
                 r = (l.entries, l.error)
@@ -865,15 +895,26 @@ public actor Engine {
                 doneIDs.append(f[1]); donePaths.append(f[3])
                 appendLog("  Downloaded: \(f[2])")
             }
-            await store.markDownloaded(sid, ids: doneIDs)
+            // An archive.org item downloads as files whose ids start with the item's id.
+            let marked = picked.filter { p in doneIDs.contains { $0 == p.id || $0.hasPrefix(p.id + "/") } }
+            await store.markDownloaded(sid, ids: doneIDs + marked.map(\.id))
+            if !marked.isEmpty, ArchiveSearch.isSearch(src.url) { await store.appendArchive(sid, marked) }
             writeSidecars(paths: donePaths, profile: profile)
             if !doneIDs.isEmpty { await applyKeepLast(src) }
+            if !doneIDs.isEmpty { await autoSonarr(src, paths: donePaths, settings: st.settings) }
             if !doneIDs.isEmpty { await notifyServers(src, st.settings) }
             if src.saveChannelCover == true, throttled == nil, !donePaths.isEmpty {
                 await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
             }
             if let t = throttled { startPause(t) }
-            appendLog("\(tag) \(cancelled ? "Cancelled" : throttled != nil ? "Stopped (YouTube throttling)" : "Finished"): \(doneIDs.count) of \(picked.count) downloaded")
+            // Stopped by a YouTube limit or a download pause (not by Cancel): keep the rest for later.
+            let finished = Set(marked.map(\.id))
+            let leftover = picked.filter { !finished.contains($0.id) && !doneIDs.contains($0.id) }.map(\.id)
+            if (throttled != nil || pauseStop) && !leftover.isEmpty {
+                await store.holdDownloads(sid, leftover)
+                appendLog("\(tag) Kept \(leftover.count) picked video(s); they download when the pause ends")
+            }
+            appendLog("\(tag) \(cancelled && !pauseStop ? "Cancelled" : throttled != nil ? "Stopped (YouTube throttling)" : pauseStop ? "Paused" : "Finished"): \(doneIDs.count) of \(picked.count) downloaded")
             if !doneIDs.isEmpty {
                 notify(Notice(kind: .downloaded, title: "YTArr: \(src.name)", body: doneIDs.count == 1 ? "1 video downloaded" : "\(doneIDs.count) videos downloaded"))
             }
@@ -1091,6 +1132,14 @@ public actor Engine {
             progress = "Downloading \(picked.count) selected episode(s)..."
             appendLog("\(tag) Downloading \(picked.count) selected episode(s)...")
             let res = await recipeDownloadAll(picked, recipe: recipe, src: src, st: st)
+            if pauseStop {
+                let settled = Set(res.done + res.noMedia)
+                let leftover = picked.map(\.id).filter { !settled.contains($0) }
+                if !leftover.isEmpty {
+                    await store.holdDownloads(src.id, leftover)
+                    appendLog("\(tag) Kept \(leftover.count) picked episode(s); they download when downloads resume")
+                }
+            }
             if let e = res.errors.first, res.done.isEmpty, picked.count > 0, res.noMedia.isEmpty { appendLog("\(tag) Error: \(e)") }
             appendLog("\(tag) \(cancelled ? "Cancelled" : "Finished"): \(res.done.count) of \(picked.count) downloaded"
                       + (res.noMedia.isEmpty ? "" : ", \(res.noMedia.count) have no audio on their page yet"))
@@ -1102,6 +1151,172 @@ public actor Engine {
         case .scanPlaylists, .refreshCover:
             appendLog("\(tag) Not available for site recipe sources")
         }
+    }
+
+    // MARK: archive.org searches
+
+    /// Lists an archive.org search through its API and downloads the items that aren't had yet with yt-dlp.
+    private func runArchiveSearchCheck(_ src: Source, query: String, profile: Profile, exe: URL, st: Store.State, ffmpegDir: String?) async {
+        let id = src.id
+        progress = "Searching archive.org..."
+        appendLog("[\(src.name)] Searching archive.org: \(query)")
+        let all: [CatalogEntry]
+        do { all = try await ArchiveSearch.list(query: query) }
+        catch { await finish(id, "Error: archive.org search failed: \(error.localizedDescription)"); return }
+        if cancelled { await finish(id, "Cancelled"); return }
+        guard !all.isEmpty else { await finish(id, "Error: the archive.org search found nothing"); return }
+
+        if !src.initialSyncDone {
+            await store.saveCatalog(id, .videos, all)
+            var keep = 0
+            if src.monitorOnly != true {
+                switch src.backfillMode {
+                case .all: keep = all.count
+                case .latest: keep = max(src.backfillCount, 0)
+                case .fromNow, .nothing: keep = 0
+                }
+            }
+            await store.appendArchive(id, Array(all.dropFirst(keep)))
+            await store.mutateSource(id) { $0.initialSyncDone = true }
+            if keep == 0 { await finish(id, "Indexed \(all.count) archive.org items - nothing downloaded", markInitial: true); return }
+        } else {
+            let fresh = await store.mergeNew(id, all).filter { $0.ignored != true }
+            if src.monitorOnly == true {
+                await store.appendArchive(id, fresh)
+                guard !fresh.isEmpty else { await finish(id, "Monitor - nothing new"); return }
+                let titles = fresh.prefix(3).map(\.title).joined(separator: "; ")
+                notify(Notice(kind: .newVideos, title: "YTArr: \(src.name)",
+                              body: (fresh.count == 1 ? "1 new item: " : "\(fresh.count) new items: ") + String(titles.prefix(140))))
+                await finish(id, "Monitor - \(fresh.count) new item\(fresh.count == 1 ? "" : "s") (not downloaded)")
+                return
+            }
+        }
+
+        let archived = await store.archivedIDs(id)
+        var todo = await store.catalog(id, .videos).filter { !$0.downloaded && $0.ignored != true && !archived.contains($0.id) }
+        if let cap = src.maxPerCheck, cap > 0, todo.count > cap { todo = Array(todo.prefix(cap)) }
+        guard !todo.isEmpty else { await finish(id, "OK - nothing new"); return }
+
+        let root = AppPaths.expand(st.settings.libraryRoot)
+        let dest = URL(fileURLWithPath: src.destination.isEmpty ? root + "/" + AppPaths.sanitize(profile.name) : AppPaths.expand(src.destination))
+        if let vol = Self.missingVolume(dest.path) { await finish(id, "Error: \(vol) is not mounted - skipped (nothing was written)"); return }
+        if let low = Self.lowDisk(dest.path, minGB: st.settings.minFreeGB) { await finish(id, "Error: \(low) - skipped (nothing was downloaded)"); return }
+        try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+        progress = "Downloading \(todo.count) archive.org item(s)..."
+        appendLog("[\(src.name)] Downloading \(todo.count) new archive.org item(s)...")
+        let args = ArgBuilder.downloadArgs(source: src, profile: profile, settings: st.settings, archive: store.archiveURL(for: id),
+                                           destination: dest, ffmpegDir: ffmpegDir, urls: todo.map(\.url),
+                                           rateLimitKBps: policy(st.settings).limitKBps)
+        let sink = LineSink()
+        do {
+            _ = try await ProcessRunner.run(exe, args, box: box) { [weak self] line in
+                sink.add(line)
+                Task { await self?.ingestLive(line) }
+            }
+        } catch { await finish(id, "Error: could not run yt-dlp: \(error.localizedDescription)"); return }
+
+        var doneIDs: [String] = [], donePaths: [String] = [], errors: [String] = []
+        for line in sink.lines {
+            if line.hasPrefix("YTARR_DONE\t") {
+                let f = line.components(separatedBy: "\t")
+                guard f.count >= 4 else { continue }
+                let rec = DownloadRecord(date: Date(), sourceName: src.name, videoID: f[1], title: f[2], path: f[3])
+                await store.append(rec); await store.appendEpisode(id, rec)
+                doneIDs.append(f[1]); donePaths.append(f[3])
+                appendLog("  Downloaded: \(f[2])")
+            } else if line.hasPrefix("ERROR:") { errors.append(line) }
+        }
+        // Items whose files all came down count as had; the rest are tried again next time.
+        let done = todo.filter { p in doneIDs.contains { $0 == p.id || $0.hasPrefix(p.id + "/") } }
+        await store.markDownloaded(id, ids: done.map(\.id))
+        await store.appendArchive(id, done)
+        writeSidecars(paths: donePaths, profile: profile)
+        if !donePaths.isEmpty {
+            await applyKeepLast(src)
+            await autoSonarr(src, paths: donePaths, settings: st.settings)
+            await notifyServers(src, st.settings)
+        }
+        let result: String
+        if cancelled { result = "Cancelled" }
+        else if !done.isEmpty { result = "OK - \(done.count) new" + (errors.isEmpty ? "" : " (\(errors.count) errors)") }
+        else if let e = errors.last { result = "Error: " + String(e.prefix(200)) }
+        else { result = "OK - nothing new" }
+        await finish(id, result)
+    }
+
+    // MARK: Sonarr matching
+
+    /// The episode list and show name for a source's Sonarr series.
+    private func sonarrTarget(_ src: Source, _ settings: Settings) async throws -> (show: String, episodes: [SonarrEpisode]) {
+        guard MediaServers.sonarrConfigured(settings) else { throw MediaServers.Failure.notConfigured }
+        guard let sid = src.sonarrSeriesID else { throw SonarrError.noSeries }
+        let eps = try await MediaServers.sonarrEpisodes(settings, seriesID: sid)
+        var show = (src.sonarrShowName ?? "").trimmingCharacters(in: .whitespaces)
+        if show.isEmpty { show = (try? await MediaServers.sonarrSeries(settings))?.first { $0.id == sid }?.title ?? src.name }
+        return (show, eps)
+    }
+
+    public enum SonarrError: LocalizedError {
+        case noSeries
+        public var errorDescription: String? { "pick a Sonarr series on the source's settings first" }
+    }
+
+    /// What "Match to Sonarr" would rename among this source's downloaded files. Nothing is changed.
+    public func sonarrPlan(_ id: UUID) async throws -> (show: String, renames: [SonarrRename]) {
+        guard let src = await store.source(id) else { throw SonarrError.noSeries }
+        let st = await store.snapshot()
+        let t = try await sonarrTarget(src, st.settings)
+        let paths = await store.episodes(id, sourceName: src.name).map(\.path)
+        return (t.show, SonarrRenamer.plan(paths: paths, showName: t.show, episodes: t.episodes))
+    }
+
+    /// Renames the chosen files and (optionally) asks Sonarr to import their folders. Returns a summary.
+    public func sonarrApply(_ id: UUID, paths: Set<String>, importToSonarr: Bool) async -> String {
+        guard let src = await store.source(id) else { return "Source not found" }
+        let st = await store.snapshot()
+        do {
+            let plan = try await sonarrPlan(id)
+            let chosen = plan.renames.filter { paths.contains($0.path) }
+            return await renameAndImport(src, chosen, settings: st.settings, importToSonarr: importToSonarr)
+        } catch { return "Couldn't match: \(error.localizedDescription)" }
+    }
+
+    private func renameAndImport(_ src: Source, _ chosen: [SonarrRename], settings: Settings, importToSonarr: Bool) async -> String {
+        let moves = SonarrRenamer.apply(chosen)
+        await store.renamePaths(src.id, moves)
+        for (o, n) in moves.sorted(by: { $0.key < $1.key }) {
+            appendLog("[\(src.name)] Renamed for Sonarr: \((o as NSString).lastPathComponent) -> \((n as NSString).lastPathComponent)")
+        }
+        var msg = "Renamed \(moves.count) of \(chosen.count) file\(chosen.count == 1 ? "" : "s")."
+        if importToSonarr && !moves.isEmpty {
+            let folders = Set(moves.values.map { ($0 as NSString).deletingLastPathComponent })
+            var failed: [String] = []
+            for f in folders.sorted() {
+                do { try await MediaServers.sonarrImport(settings, folder: f) }
+                catch { failed.append("\(f): \(error.localizedDescription)") }
+            }
+            if failed.isEmpty {
+                msg += " Asked Sonarr to import \(folders.count == 1 ? "the folder" : "\(folders.count) folders") (Activity in Sonarr shows the result)."
+                appendLog("[\(src.name)] Asked Sonarr to import \(folders.count) folder(s)")
+            } else {
+                msg += " Sonarr import failed: " + failed.joined(separator: "; ")
+                appendLog("[\(src.name)] Sonarr import failed: " + failed.joined(separator: "; "))
+            }
+        }
+        return msg
+    }
+
+    /// After a download: rename confident matches (high only) and hand them to Sonarr, when the source asks for it.
+    private func autoSonarr(_ src: Source, paths: [String], settings: Settings) async {
+        guard src.sonarrAuto == true, src.sonarrSeriesID != nil, !paths.isEmpty else { return }
+        do {
+            let t = try await sonarrTarget(src, settings)
+            let plan = SonarrRenamer.plan(paths: paths, showName: t.show, episodes: t.episodes)
+            let sure = plan.filter { $0.match?.confidence == .high && !$0.clash }
+            let unsure = plan.count - sure.count
+            if !sure.isEmpty { _ = await renameAndImport(src, sure, settings: settings, importToSonarr: true) }
+            if unsure > 0 { appendLog("[\(src.name)] \(unsure) download(s) need a look on Match to Sonarr (no confident episode match)") }
+        } catch { appendLog("[\(src.name)] Sonarr matching skipped: \(error.localizedDescription)") }
     }
 
     /// Live progress line from yt-dlp's progress template.

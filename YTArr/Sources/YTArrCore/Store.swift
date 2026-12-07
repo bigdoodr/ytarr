@@ -9,6 +9,7 @@ public actor Store {
         public var sources: [Source] = []
         public var history: [DownloadRecord] = []
         public var recipes: [SiteRecipe]? = nil   // optional so state files from before recipes still load
+        public var pendingDownloads: [String: [String]]? = nil   // source id -> picked videos waiting out a pause
     }
 
     private var state: State
@@ -79,6 +80,29 @@ public actor Store {
         try? FileManager.default.removeItem(at: episodesURL(for: id))
         save()
     }
+    // MARK: Picked downloads held through a pause (kept in state.json, so a restart doesn't lose them)
+
+    public func holdDownloads(_ id: UUID, _ videoIDs: [String]) {
+        guard !videoIDs.isEmpty else { return }
+        var all = state.pendingDownloads ?? [:]
+        var list = all[id.uuidString] ?? []
+        for v in videoIDs where !list.contains(v) { list.append(v) }
+        all[id.uuidString] = list
+        state.pendingDownloads = all; save()
+    }
+
+    /// Hands back (and forgets) every held pick, for sources that still exist.
+    public func takePendingDownloads() -> [(UUID, [String])] {
+        guard let all = state.pendingDownloads, !all.isEmpty else { return [] }
+        state.pendingDownloads = nil; save()
+        return all.compactMap { k, v in
+            guard let id = UUID(uuidString: k), state.sources.contains(where: { $0.id == id }), !v.isEmpty else { return nil }
+            return (id, v)
+        }.sorted { $0.0.uuidString < $1.0.uuidString }
+    }
+
+    public func pendingDownloadCount() -> Int { (state.pendingDownloads ?? [:]).values.reduce(0) { $0 + $1.count } }
+
     // MARK: Site recipes
 
     public func recipe(_ id: UUID) -> SiteRecipe? { state.recipes?.first { $0.id == id } }
@@ -144,6 +168,17 @@ public actor Store {
         list.removeAll { $0.videoID == r.videoID }
         list.insert(r, at: 0)
         writeEpisodes(id, list)
+    }
+
+    /// Follows files that were renamed (e.g. for Sonarr) so the feed, keep-last-N and history still find them.
+    public func renamePaths(_ id: UUID, _ moves: [String: String]) {
+        guard !moves.isEmpty else { return }
+        if var list = readEpisodes(id) {
+            for i in list.indices { if let n = moves[list[i].path] { list[i].path = n } }
+            writeEpisodes(id, list)
+        }
+        for i in state.history.indices { if let n = moves[state.history[i].path] { state.history[i].path = n } }
+        save()
     }
 
     public func removeEpisodes(_ id: UUID, videoIDs: Set<String>) {

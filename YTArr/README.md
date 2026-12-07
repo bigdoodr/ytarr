@@ -74,15 +74,32 @@ A **site recipe** (Recipes tab) teaches YTArr to read such a site, and a source 
 Recipe sources download the audio directly (no yt-dlp), name files `<date> - <title>.<ext>`, and write title, album,
 artist (the source's name), date, description and the episode picture into the file with ffmpeg. Everything else works as
 for other sources: First check, Monitor only, Browse, max per check, keep last N, podcast feed, media server rescans and
-notifications. If an episode's page has no audio yet, it is tried again on the next checks (up to 8). Recipe sources keep
-running while YouTube downloads are paused by a rate limit. Recipes are stored in `state.json` only, not in the app.
+notifications. If an episode's page has no audio yet, it is tried again on the next checks (up to 8). Recipe sources (like
+all non-YouTube sources) keep running while YouTube downloads are paused by a rate limit. Recipes are stored in `state.json` only, not in the app.
+
+## archive.org searches
+Paste an archive.org search link (`https://archive.org/search?query=...`, filters such as media type are kept) as a
+source's URL. YTArr lists the results through archive.org's search API (newest uploads first, up to 5,000) into the
+Browse page, and downloads items with yt-dlp using the source's profile. First check, Monitor only, max per check and
+the rest work as for YouTube sources, so new uploads that match the search come in on their own.
+
+## Match to Sonarr
+For shows whose uploads are named by air date, broadcast number or guests instead of S01E02 (common on archive.org):
+add Sonarr's address and API key under Settings > Media servers, then pick the **Sonarr series** on the source.
+**Match to Sonarr** (Browse page) lists the source's downloaded video files with the episode each one matches and how
+sure it is: a broadcast number ("No 83", counted in air-date order), S01E02 in the name, a written or numeric air date,
+or guest/title words within the year in the name. Nothing changes until you tick files and press **Rename selected**:
+the video and its sidecars become `Show - S01E02 - Title.ext`, and Sonarr is asked to import them (Move).
+Low-confidence matches start unticked. **Rename and import after each download** (on the source) does this for
+high-confidence matches only; anything else waits on the Match to Sonarr page.
 
 ## YouTube rate limits
 Downloads are paced (a pause between requests and between videos, set in Settings). If YouTube still starts refusing
-("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all work for 60 minutes
+("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all YouTube work for 60 minutes
 (30 for a bot check) instead of failing through every remaining video, which only makes the block last longer.
-The header shows "Paused until ...", the source stays due, and checks resume by themselves. Anything that didn't finish
-isn't marked as downloaded. A browser-cookies setting (Settings) helps with bot checks. The "First check" choice
+The header shows "Paused until ...", the source stays due, and checks resume by themselves. Sources that don't use YouTube (site recipes, archive.org, other sites) keep running. Anything that didn't finish
+isn't marked as downloaded. Videos you picked on the Browse page that hadn't downloaded yet are kept (even across a
+restart) and download by themselves when the pause ends. A browser-cookies setting (Settings) helps with bot checks. The "First check" choice
 only applies once per source: **Everything** downloads the whole channel, so use **Index only** for big channels and
 pick videos on the Browse page.
 

@@ -127,12 +127,32 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var saveChannelCover: Bool?    // save the channel picture as cover.jpg in the folder the videos land in
     public var recipeID: UUID?            // a site recipe finds this source's episodes instead of yt-dlp
     public var recipeMisses: [String: Int]? // episodes whose page had no audio yet, and how many checks have tried them
+    public var sonarrSeriesID: Int?       // match downloads to this Sonarr series' episodes ("Match to Sonarr")
+    public var sonarrShowName: String?    // name used in renamed files; nil = the series title in Sonarr
+    public var sonarrAuto: Bool?          // after each download, rename confident matches and ask Sonarr to import them
 
     /// True when a site recipe (not yt-dlp) handles this source.
     public var usesRecipe: Bool { recipeID != nil }
 
+    /// False for sources that never talk to YouTube (site recipes, archive.org searches, other sites yt-dlp supports),
+    /// so they keep running while YouTube downloads are paused by a rate limit or bot check.
+    public var isYouTube: Bool {
+        if usesRecipe { return false }
+        let u = url.lowercased()
+        return u.contains("youtube.com") || u.contains("youtu.be") || u.contains("youtube-nocookie.com")
+    }
+
     public var nextCheck: Date {
         (lastChecked ?? .distantPast).addingTimeInterval(Double(intervalMinutes) * 60)
+    }
+
+    /// Adds https:// to an address typed without a scheme ("archive.org/search?query=x").
+    /// Leaves blanks, explicit schemes (http://, https://, ...) and recipe templates ("{url}") alone.
+    public static func normalizedURL(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.hasPrefix("{") || t.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://"#, options: .regularExpression) != nil { return t }
+        if t.hasPrefix("//") { return "https:" + t }
+        return "https://" + t
     }
 
     public static func detectKind(_ url: String) -> SourceKind {
@@ -184,6 +204,8 @@ public struct Settings: Codable, Hashable, Sendable {
     public var jellyfinAPIKey: String?
     public var absURL: String?
     public var absAPIToken: String?
+    public var sonarrURL: String?
+    public var sonarrAPIKey: String?
 }
 
 
