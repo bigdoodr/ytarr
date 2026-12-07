@@ -470,7 +470,8 @@ enum Pages {
         \(H.input("Sonarr address", "sonarrURL", s.sonarrURL ?? "", hint: "Optional, for Match to Sonarr. e.g. http://mac-mini.local:8989"))
         \(H.input("Sonarr API key", "sonarrAPIKey", "", hint: (s.sonarrAPIKey ?? "").isEmpty ? "Sonarr: Settings, General, API Key" : "A key is saved. Leave blank to keep it.", type: "password"))
         \(H.input("Audiobookshelf API token", "absAPIToken", "", hint: (s.absAPIToken ?? "").isEmpty ? "A user's API token in Audiobookshelf (an admin user is needed to scan)" : "A token is saved. Leave blank to keep it.", type: "password"))
-        <div class="full row"><button class="p">Save</button> <button formaction="/settings/media-test">Test</button></div>
+        <div class="full row"><button class="p">Save</button> <button formaction="/settings/media-test" onclick="return ytTest(this,'mediaTestOut')">Test</button></div>
+        <div class="full" id="mediaTestOut" aria-live="polite"></div>
         </form>
         """
         let notifications = """
@@ -487,7 +488,8 @@ enum Pages {
         \(H.check("Notify when videos are downloaded", "pushOnDownload", s.pushOnDownload != false))
         \(H.check("Notify about new videos (Monitor only)", "pushOnNew", s.pushOnNew != false))
         \(H.check("Notify about problems", "pushOnProblem", s.pushOnProblem != false))
-        <div class="full row"><button class="p">Save</button> <button formaction="/settings/push-test">Test</button></div>
+        <div class="full row"><button class="p">Save</button> <button formaction="/settings/push-test" onclick="return ytTest(this,'pushTestOut')">Test</button></div>
+        <div class="full" id="pushTestOut" aria-live="polite"></div>
         </form>
         """
         let podcast = """

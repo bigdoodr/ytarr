@@ -146,6 +146,15 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
         (lastChecked ?? .distantPast).addingTimeInterval(Double(intervalMinutes) * 60)
     }
 
+    /// Adds https:// to an address typed without a scheme ("archive.org/search?query=x").
+    /// Leaves blanks, explicit schemes (http://, https://, ...) and recipe templates ("{url}") alone.
+    public static func normalizedURL(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.hasPrefix("{") || t.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://"#, options: .regularExpression) != nil { return t }
+        if t.hasPrefix("//") { return "https:" + t }
+        return "https://" + t
+    }
+
     public static func detectKind(_ url: String) -> SourceKind {
         let u = url.lowercased()
         if u.contains("list=") || u.contains("/playlist") { return .playlist }

@@ -96,6 +96,16 @@ final class SonarrArchiveTests: XCTestCase {
         XCTAssertTrue(after.isEmpty)
     }
 
+    func testURLsTypedWithoutHTTPSGetIt() {
+        XCTAssertEqual(Source.normalizedURL(" archive.org/search?query=x "), "https://archive.org/search?query=x")
+        XCTAssertEqual(Source.normalizedURL("youtube.com/@name"), "https://youtube.com/@name")
+        XCTAssertEqual(Source.normalizedURL("//example.com/a"), "https://example.com/a")
+        XCTAssertEqual(Source.normalizedURL("http://mac-mini.local/feed"), "http://mac-mini.local/feed")
+        XCTAssertEqual(Source.normalizedURL("https://a.b/c"), "https://a.b/c")
+        XCTAssertEqual(Source.normalizedURL("{url}?page={page}"), "{url}?page={page}")
+        XCTAssertEqual(Source.normalizedURL(""), "")
+    }
+
     func testArchiveSearchParse() throws {
         let json = #"""
         {"responseHeader":{},"response":{"numFound":2,"start":0,"docs":[

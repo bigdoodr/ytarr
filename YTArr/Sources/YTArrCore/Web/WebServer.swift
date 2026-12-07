@@ -207,7 +207,7 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
                            Pages.sourceForm(await store.snapshot(), s, isNew: false, jellyfin: m.jellyfin, audiobookshelf: m.abs, sonarr: m.sonarr, feedURL: feed)))
     }
     @Sendable func apply(_ f: Form, to s: inout Source) {
-        s.name = f.str("name"); s.url = f.str("url")
+        s.name = f.str("name"); s.url = Source.normalizedURL(f.str("url"))
         if let p = UUID(uuidString: f.str("profile")) { s.profileID = p }
         s.destination = f.str("destination")
         s.jellyfinLibraryID = f.str("jellyfinLibrary").isEmpty ? nil : f.str("jellyfinLibrary")
@@ -423,7 +423,7 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     }
     @Sendable func recipeFrom(_ f: Form) -> SiteRecipe {
         var r = SiteRecipe(id: UUID(uuidString: f.str("id")) ?? UUID(), name: f.str("name"), linkPattern: f.raw("linkPattern"))
-        r.listURL = f.str("listURL"); r.olderURL = f.str("olderURL")
+        r.listURL = Source.normalizedURL(f.str("listURL")); r.olderURL = Source.normalizedURL(f.str("olderURL"))
         r.olderLinkPattern = f.raw("olderLinkPattern"); r.mediaPattern = f.raw("mediaPattern")
         r.mediaExclude = f.raw("mediaExclude"); r.titleCleanup = f.raw("titleCleanup")
         r.dateFormat = f.str("dateFormat"); r.userAgent = f.str("userAgent")
@@ -522,6 +522,7 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
                 out = "<p class=ok>Sent. It should arrive on your phone in a moment.</p>"
             } catch { out = "<p class=bad>\(H.esc(error.localizedDescription))</p>" }
         }
+        if request.uri.queryParameters["inline"] != nil { return html(out) }
         return html(H.page("Test notification", active: "settings", status: await engine.status(),
                            "<h1>Phone notification test</h1>\(out)<p><a class=\"btn\" href=\"/settings#notifications\">Back to Settings</a></p>"))
     }
@@ -548,6 +549,7 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
                 out += "<p class=ok>Sonarr: connected. \(list.count) series.</p>"
             } catch { out += "<p class=bad>Sonarr: \(H.esc(error.localizedDescription))</p>" }
         } else { out += "<p class=mut>Sonarr: not configured.</p>" }
+        if request.uri.queryParameters["inline"] != nil { return html(out) }
         return html(H.page("Media servers", active: "settings", status: await engine.status(),
                            "<h1>Media servers</h1>\(out)<p><a class=\"btn\" href=\"/settings#media\">Back to Settings</a></p>"))
     }
