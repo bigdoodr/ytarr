@@ -1,0 +1,85 @@
+name: Build, sign and notarize YTArr
+description: Archives the app with Developer ID, notarizes and staples it, and writes YTArr.zip to the workspace.
+inputs:
+  version: { description: "Marketing version, e.g. 1.3.1", required: true }
+  build: { description: "Build number (CFBundleVersion); must only go up", required: true }
+  team-id: { description: "Apple team ID", required: true }
+  p12-base64: { description: "Developer ID certificate (.p12, base64)", required: true }
+  p12-password: { description: "Password of the .p12", required: true }
+  notary-key-base64: { description: "App Store Connect API key (.p8, base64)", required: true }
+  notary-key-id: { description: "API key ID", required: true }
+  notary-issuer-id: { description: "API issuer ID", required: true }
+runs:
+  using: composite
+  steps:
+    - name: Import Developer ID certificate
+      shell: bash
+      env:
+        P12_BASE64: ${{ inputs.p12-base64 }}
+        P12_PASSWORD: ${{ inputs.p12-password }}
+      run: |
+        KC="$RUNNER_TEMP/build.keychain-db"
+        KCPW="$(uuidgen)"
+        echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+        security create-keychain -p "$KCPW" "$KC"
+        security set-keychain-settings -lut 21600 "$KC"
+        security unlock-keychain -p "$KCPW" "$KC"
+        security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+        security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC"
+        security list-keychains -d user -s "$KC" login.keychain-db
+        rm -f "$RUNNER_TEMP/cert.p12"
+
+    - name: Archive
+      shell: bash
+      env:
+        TEAM_ID: ${{ inputs.team-id }}
+        VERSION: ${{ inputs.version }}
+        BUILD: ${{ inputs.build }}
+      run: |
+        xcodebuild archive \
+          -project ytarr.xcodeproj -scheme ytarr -configuration Release \
+          -destination 'generic/platform=macOS' \
+          -archivePath "$RUNNER_TEMP/YTArr.xcarchive" \
+          CODE_SIGN_STYLE=Manual \
+          CODE_SIGN_IDENTITY="Developer ID Application" \
+          DEVELOPMENT_TEAM="$TEAM_ID" \
+          ENABLE_HARDENED_RUNTIME=YES \
+          OTHER_CODE_SIGN_FLAGS="--timestamp" \
+          MARKETING_VERSION="$VERSION" \
+          CURRENT_PROJECT_VERSION="$BUILD"
+
+    - name: Export
+      shell: bash
+      env:
+        TEAM_ID: ${{ inputs.team-id }}
+      run: |
+        cat > "$RUNNER_TEMP/export.plist" <<PLIST
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>method</key><string>developer-id</string>
+          <key>teamID</key><string>$TEAM_ID</string>
+          <key>signingStyle</key><string>manual</string>
+          <key>signingCertificate</key><string>Developer ID Application</string>
+        </dict></plist>
+        PLIST
+        xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/YTArr.xcarchive" \
+          -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist"
+
+    - name: Notarize and staple
+      shell: bash
+      env:
+        NOTARY_KEY_P8_BASE64: ${{ inputs.notary-key-base64 }}
+        NOTARY_KEY_ID: ${{ inputs.notary-key-id }}
+        NOTARY_ISSUER_ID: ${{ inputs.notary-issuer-id }}
+      run: |
+        echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+        cd "$RUNNER_TEMP/export"
+        ditto -c -k --keepParent YTArr.app notarize.zip
+        xcrun notarytool submit notarize.zip --key "$RUNNER_TEMP/notary.p8" \
+          --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+        xcrun stapler staple YTArr.app
+        xcrun stapler validate YTArr.app
+        spctl -a -vv YTArr.app
+        rm -f notarize.zip "$RUNNER_TEMP/notary.p8"
+        ditto -c -k --keepParent YTArr.app "$GITHUB_WORKSPACE/YTArr.zip"

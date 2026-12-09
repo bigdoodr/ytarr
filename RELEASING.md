@@ -9,9 +9,31 @@
    `gh release create v1.0.0 YTArr.zip --title "YTArr 1.0" --notes-file RELEASE_NOTES.md`
 
 ## Automated release (GitHub Actions)
-`.github/workflows/release.yml` does steps 3-6 above when you push a tag like `v1.0.0`: it runs the tests, builds, signs with
-Developer ID, notarizes, staples, zips, and creates the GitHub release with `RELEASE_NOTES.md` and `YTArr.zip`.
-Update `RELEASE_NOTES.md` before tagging. The tag sets the app version (`v1.2.0` becomes 1.2.0).
+`.github/workflows/release.yml` does steps 3-6 above: it runs the tests, builds, signs with Developer ID, notarizes,
+staples, zips, and creates the GitHub release with `RELEASE_NOTES.md`, `YTArr.zip` and the Sparkle `appcast.xml`. It runs:
+
+- **When a labelled pull request is merged into main.** Put `release:patch`, `release:minor` or `release:major` on the PR
+  (update `RELEASE_NOTES.md` in the PR). On merge, the version is the next one after the newest `vX.Y.Z` tag, and the tag
+  is created on the merge commit. A PR without one of those labels is merged without a release.
+- **When you push a tag** like `v1.3.1` (the tag sets the version), as before.
+
+Build numbers (`CFBundleVersion`) are UTC timestamps (`20261209162000`), shared by releases and beta builds, so
+Sparkle always sees the newer build as newer.
+
+## Beta builds of pull requests
+`.github/workflows/beta.yml` builds every push to a pull request (from this repo, not drafts) the same way and publishes
+it as a pre-release named `pr-<number>`, replacing that PR's previous build. It also comments on the PR with the link.
+The version shown is the version the PR would release as, plus "beta (PR #n, commit)".
+
+To try one without Xcode: in the YTArr menu, turn on **Get Beta Updates**, then **Check for YTArr Updates...**. With
+beta updates on, the app reads `appcast-beta.xml` from the `beta-feed` pre-release, which always lists the newest PR build
+or release (whichever came last). When the PR is merged with a release label, the release is newer, so beta Macs move to
+it. Turn the toggle off to only get releases; a Mac on a beta build stays on it until the next release.
+
+When a pull request closes, its pre-release and tag are deleted, and if the beta feed still pointed at it, the feed goes
+back to the latest release. Don't delete the `beta-feed` pre-release; the workflows recreate it if it's missing.
+
+Each beta build is notarized, so it takes about as long as a release. Pushes to the same PR cancel a build in progress.
 
 One-time setup: repo Settings > Secrets and variables > Actions > New repository secret.
 
