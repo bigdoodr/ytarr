@@ -350,39 +350,74 @@ enum Pages {
     }
 
     // MARK: Activity
-    static func activity(_ st: Store.State, _ status: Engine.Status, _ log: [String]) -> String {
+    private static let activityTabs = [("queue", "Activity", "/activity"), ("history", "Recent downloads", "/activity/history"), ("log", "Log", "/activity/log")]
+
+    /// What is running now and what is waiting.
+    static func activity(_ status: Engine.Status) -> String {
         let now: String
         if let r = status.running {
-            now = "<p><b>\(H.esc(r))</b>: \(H.esc(status.progress)) <form style=\"display:inline\" method=\"post\" action=\"/activity/cancel\"><button class=\"d\">Cancel</button></form></p>"
+            let kind = status.currentIsDownload ? "Downloading" : "Working on"
+            now = """
+            <table class="qt"><tr><th></th><th>Source</th><th>Progress</th><th></th></tr>
+            <tr><td>&#9654;</td><td><b>\(H.esc(r))</b><br><small>\(kind)</small></td><td>\(H.esc(status.progress))</td>
+            <td><form method="post" action="/activity/cancel"><button class="d">Cancel</button></form></td></tr></table>
+            """
+        } else if status.updating {
+            now = "<p>Updating yt-dlp...</p>"
         } else { now = "<p class=mut>Nothing running.</p>" }
-        let queued = status.queued.isEmpty ? "" : "<p class=mut>Queued: \(status.queued.map(H.esc).joined(separator: ", "))</p>"
-        let rows = st.history.prefix(100).map {
+        let held = status.downloadsPaused ? " <span class=pill>held while downloads are paused</span>" : ""
+        let queued: String
+        if status.waiting.isEmpty { queued = "<p class=mut>Nothing queued.</p>" }
+        else {
+            let rows = status.waiting.enumerated().map { i, q in
+                "<tr><td>\(i + 1)</td><td>\(H.esc(q.source))</td><td>\(H.esc(q.what))\(q.held ? held : "")</td></tr>"
+            }.joined()
+            queued = "<table class=\"qt\"><tr><th></th><th>Source</th><th>Waiting to</th></tr>\(rows)</table>"
+        }
+        var note = ""
+        if let p = status.pausedUntil { note = "<p class=bad>YouTube asked YTArr to slow down. YouTube work waits until \(H.date(p)).</p>" }
+        else if status.downloadsPaused { note = "<p class=bad>\(H.esc(status.downloadsNote)). Use Resume at the top of the page to start again.</p>" }
+        return "<h1>Activity</h1>" + H.subnav(activityTabs, active: "queue", """
+        \(note)<h2>Running now</h2>\(now)
+        <h2>Queued\(status.waiting.isEmpty ? "" : " (\(status.waiting.count))")</h2>\(queued)
+        <p><small>Picked downloads and listing run first, then scheduled source checks.</small></p>
+        """)
+    }
+
+    static let historyPageSize = 25
+
+    /// The download history, newest first, one page at a time.
+    static func history(_ st: Store.State, page requested: Int) -> String {
+        let total = st.history.count
+        let pages = max(1, (total + historyPageSize - 1) / historyPageSize)
+        let page = min(max(requested, 1), pages)
+        let slice = st.history.dropFirst((page - 1) * historyPageSize).prefix(historyPageSize)
+        let rows = slice.map {
             "<tr><td>\(H.date($0.date))</td><td>\(H.esc($0.sourceName))</td><td>\(H.esc($0.title))<br><small>\(H.esc($0.path))</small></td></tr>"
         }.joined()
-        return """
-        <h1>Activity</h1>\(now)\(queued)
-        <h2>Downloads</h2>
-        <div class="dl">
-        <div>\(status.downloadsNote.isEmpty ? "Downloads are allowed at full speed." : "<b>" + H.esc(status.downloadsNote) + "</b>")</div>
-        <div class="line">
-        <form method="post" action="/downloads/pause">
-        <select name="m"><option value="15">15 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option><option value="360">6 hours</option><option value="0">Until I resume</option></select>
-        <button>Pause downloads</button></form>
-        <form method="post" action="/downloads/resume"><button class="p">Resume</button></form></div>
-        <div class="line">
-        <form method="post" action="/downloads/limit">
-        <span>Limit to</span><input type="text" name="mb" placeholder="MB/s">
-        <span>for</span><select name="m"><option value="30">30 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option><option value="0">until cleared</option></select>
-        <button>Set limit</button></form>
-        <form method="post" action="/downloads/limit-clear"><button>Clear limit</button></form></div>
-        </div>
-        <p><small>Pausing stops the current download (it picks up where it left off) and holds the queue; listing and Monitor-only checks keep running. A standing limit and a schedule are in Settings.</small></p>
-        <h2>Recent downloads</h2>
-        \(st.history.isEmpty ? "<p class=mut>Nothing downloaded yet.</p>" : "<table><tr><th>When</th><th>Source</th><th>Video</th></tr>\(rows)</table>")
-        <h2>Log</h2>
-        <p><small>The activity log is also saved to <code>~/Library/Logs/YTArr/ytarr.log</code> (older entries in <code>ytarr.1.log</code>). Backups and restore: <a href=\"/settings#backup\">Settings, Backup and logs</a>.</small></p>
-        <pre>\(H.esc(log.joined(separator: "\n")))</pre>
+        func link(_ p: Int, _ label: String) -> String { "<a href=\"/activity/history?page=\(p)\">\(label)</a>" }
+        var pager = ""
+        if pages > 1 {
+            var parts: [String] = []
+            parts.append(page > 1 ? link(1, "&laquo; First") + " " + link(page - 1, "&lsaquo; Prev") : "<span>&laquo; First &lsaquo; Prev</span>")
+            let lo = max(1, page - 3), hi = min(pages, page + 3)
+            parts.append((lo...hi).map { $0 == page ? "<b>\($0)</b>" : link($0, "\($0)") }.joined(separator: " "))
+            parts.append(page < pages ? link(page + 1, "Next &rsaquo;") + " " + link(pages, "Last &raquo;") : "<span>Next &rsaquo; Last &raquo;</span>")
+            pager = "<div class=\"pg\">\(parts.joined(separator: " &nbsp; ")) &nbsp; <span>Page \(page) of \(pages), \(total) downloads</span></div>"
+        }
+        let body = total == 0 ? "<p class=mut>Nothing downloaded yet.</p>" : """
+        \(pager)<table><tr><th>When</th><th>Source</th><th>Video</th></tr>\(rows)</table>\(pager)
+        <p><small>The last 500 downloads are kept here. A source's podcast feed and keep-last-N cleanup keep their own full lists.</small></p>
         """
+        return "<h1>Activity</h1>" + H.subnav(activityTabs, active: "history", "<h2>Recent downloads</h2>" + body)
+    }
+
+    static func log(_ log: [String]) -> String {
+        "<h1>Activity</h1>" + H.subnav(activityTabs, active: "log", """
+        <h2>Log</h2>
+        <p><small>The last 200 lines, newest first. The activity log is also saved to <code>~/Library/Logs/YTArr/ytarr.log</code> (older entries in <code>ytarr.1.log</code>). Backups and restore: <a href="/settings#backup">Settings, Backup and logs</a>.</small></p>
+        <pre style="max-height:70vh">\(H.esc(log.joined(separator: "\n")))</pre>
+        """)
     }
 
     // MARK: Settings
@@ -444,7 +479,7 @@ enum Pages {
         <h2>Limits</h2>
         <form class="f" method="post" action="/settings">
         <input type="hidden" name="section" value="downloads">
-        \(H.input("Speed limit (MB/s)", "speedLimitMB", s.speedLimitKBps.map { String(format: "%g", Double($0) / 1000) } ?? "", hint: "Blank = unlimited. A schedule or a temporary limit on the Activity page can override it."))
+        \(H.input("Speed limit (MB/s)", "speedLimitMB", s.speedLimitKBps.map { String(format: "%g", Double($0) / 1000) } ?? "", hint: "Blank = unlimited. A schedule or a temporary limit from the Downloads menu at the top of every page can override it."))
         \(H.input("Minimum free disk space (GB)", "minFreeGB", String(s.minFreeGB ?? 5), hint: "Downloads are skipped when the download folder has less than this free. 0 turns the check off.", type: "number"))
         <div class="full row"><button class="p">Save</button></div>
         </form>
@@ -520,17 +555,6 @@ enum Pages {
             body += "<section class=\"spane\" id=\"sp-\(id)\">\(html)</section>"
         }
         return """
-        <style>
-        .slayout{display:flex;gap:28px;align-items:flex-start}
-        .snav{display:flex;flex-direction:column;min-width:170px;position:sticky;top:12px}
-        .snav a{padding:8px 12px;border-radius:6px;text-decoration:none;color:inherit}
-        .snav a:hover{background:rgba(128,128,128,.15)}
-        .snav a.on{background:rgba(128,128,128,.25);font-weight:600}
-        .spane{display:none;flex:1;min-width:0}
-        .spane.on{display:block}
-        .spane h2:first-child{margin-top:0}
-        @media(max-width:700px){.slayout{flex-direction:column;gap:10px}.snav{flex-direction:row;flex-wrap:wrap;position:static}}
-        </style>
         <h1>Settings</h1>
         <div class="slayout">
         <nav class="snav">\(nav)</nav>

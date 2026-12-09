@@ -10,7 +10,7 @@ Add channels and playlists in the browser, pick a media profile for each (best M
 - **Sources and profiles:** channels, playlists and other yt-dlp sites, each with its own media profile, check interval, filters and destination. Choose what the first check does: index only, new videos only, the newest N, or everything.
 - **Monitor only:** get told about new uploads and download only the videos you pick on Browse.
 - **Browse:** tabs for Videos, Shorts, Live, Playlists and Ignored, with dates and lengths. Download single videos or a tab's whole backlog, and hide videos you never want.
-- **Download controls:** pause, a temporary or standing speed limit, and a weekly schedule (pause, limit or full speed by time of day), from the Activity page or the menu bar. A free-disk-space guard keeps downloads from filling the drive.
+- **Download controls:** pause, a temporary or standing speed limit, and a weekly schedule (pause, limit or full speed by time of day), from the Downloads menu at the top of every web page or from the menu bar. The Activity page shows what is downloading and what is queued, with Recent downloads (paged) and the Log beside it. A free-disk-space guard keeps downloads from filling the drive.
 - **Keep the newest N:** optionally trim each source to its newest N downloads. Older ones go to the Trash and are not downloaded again.
 - **Notifications:** Mac notifications, plus optional phone alerts through [ntfy](https://ntfy.sh) or Pushover, with a Test button before you save.
 - **Library tools:** Jellyfin and Audiobookshelf rescans, `.nfo` sidecars, thumbnails and channel covers.
