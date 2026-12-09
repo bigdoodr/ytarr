@@ -1,8 +1,9 @@
-# YTArr 1.3.0
+# YTArr
 
 A native macOS menu-bar app that watches YouTube channels and playlists (and other sites yt-dlp supports) and downloads new videos on a schedule, managed from a web UI.
 
 ## Highlights
+- New in 1.4.0: beta builds. Turn on Get Beta Updates in the menu bar to get test builds of upcoming changes through Check for YTArr Updates; releases now publish automatically.
 - New in 1.3.0: site recipes. Point YTArr at a podcast or radio show's web pages with your own link pattern, test it in place, and it downloads and tags new episodes. "Find older episodes" backfills the archive.
 - New in 1.3.0: archive.org search links work as sources, and "Match to Sonarr" renames downloads to Sonarr's episodes (by air date, episode number or guest) and imports them, automatically for confident matches if you like.
 - New in 1.3.0: a YouTube bot check or rate limit only pauses YouTube work; recipes, archive.org and other sites keep running. Videos you picked keep their place and download when the pause ends.
