@@ -1,0 +1,105 @@
+name: Beta build
+
+# Every push to a pull request (from this repo, not a draft) builds a signed, notarized app and publishes it
+# as the pre-release "pr-<number>", replacing the previous build of that PR. The beta update feed then points
+# at it, so a Mac with "Get Beta Updates" on can install it from Check for YTArr Updates.
+# When the pull request closes, its pre-release goes away.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: beta-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: >-
+      github.event.action != 'closed' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xcode-27
+    env:
+      TEAM_ID: C7ZFPH2CB5
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      TAG: pr-${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Version and build number
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          BUMP=patch
+          case "$LABELS" in *release:major*) BUMP=major ;; *release:minor*) BUMP=minor ;; esac
+          VERSION="$(.github/scripts/next-version.sh "$BUMP")"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SHOWN=$VERSION beta (PR #$PR, $(git rev-parse --short HEAD))" >> "$GITHUB_ENV"
+          echo "BUILD=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/build-app
+        with:
+          version: ${{ env.VERSION }}
+          build: ${{ env.BUILD }}
+          team-id: ${{ env.TEAM_ID }}
+          p12-base64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          p12-password: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          notary-key-base64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          notary-key-id: ${{ secrets.NOTARY_KEY_ID }}
+          notary-issuer-id: ${{ secrets.NOTARY_ISSUER_ID }}
+
+      - name: Sign update for Sparkle and write the beta feed
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          .github/scripts/appcast.sh appcast-beta.xml \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/YTArr.zip" \
+            "$BUILD" "$SHOWN" "https://github.com/$GITHUB_REPOSITORY/pull/$PR" || [ $? -eq 3 ]
+
+      - name: Publish pre-release
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          gh release delete "$TAG" --cleanup-tag -y 2>/dev/null || true
+          printf 'Beta build of #%s: %s\n\nBuilt from %s. Install it from the YTArr menu (Check for YTArr Updates, with Get Beta Updates on), or download YTArr.zip below. It goes away when the pull request closes.\n' \
+            "$PR" "$TITLE" "$(git rev-parse --short HEAD)" > notes.md
+          gh release create "$TAG" YTArr.zip --prerelease --target "$(git rev-parse HEAD)" \
+            --title "YTArr $SHOWN" --notes-file notes.md
+          if [ -f appcast-beta.xml ]; then .github/scripts/beta-feed.sh appcast-beta.xml; fi
+
+      - name: Comment on the pull request
+        run: |
+          BODY="<!-- ytarr-beta -->
+          **Beta build ready:** YTArr $SHOWN
+
+          - In YTArr: turn on **Get Beta Updates** in the menu bar, then **Check for YTArr Updates...**
+          - Or download: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          ID="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --jq '[.[] | select(.body | startswith("<!-- ytarr-beta -->"))][0].id // empty')"
+          if [ -n "$ID" ]; then gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$ID" -f body="$BODY" >/dev/null
+          else gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$BODY" >/dev/null; fi
+
+  cleanup:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: pr-${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove the pre-release and repair the beta feed
+        run: |
+          gh release delete "$TAG" --cleanup-tag -y 2>/dev/null || true
+          # If the beta feed still offers this PR's build, point it back at the latest release.
+          # (When the merge makes a release, the Release workflow replaces the feed again.)
+          gh release download beta-feed --pattern appcast-beta.xml --dir /tmp/feed 2>/dev/null || exit 0
+          grep -q "/download/$TAG/" /tmp/feed/appcast-beta.xml || exit 0
+          gh release download --pattern appcast.xml --dir /tmp/stable 2>/dev/null || exit 0
+          .github/scripts/beta-feed.sh /tmp/stable/appcast.xml

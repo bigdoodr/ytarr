@@ -102,6 +102,7 @@ struct MenuContent: View {
     let updater: Updater
     @Environment(\.openWindow) private var openWindow
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @AppStorage(Updater.betaKey) private var betaUpdates = false
 
     var body: some View {
         if let e = host.error { Text(e) }
@@ -125,6 +126,9 @@ struct MenuContent: View {
         Button("Update yt-dlp Now") { host.updateYtDlp() }
         Button("Check for YTArr Updates...") { updater.checkForUpdates() }
             .disabled(!updater.isConfigured)
+        Toggle("Get Beta Updates", isOn: $betaUpdates)
+            .disabled(!updater.isConfigured)
+            .help("Also offer test builds from open pull requests. Turn it off to wait for the next release.")
         Button("Settings...") { NSApplication.shared.activate(ignoringOtherApps: true); openWindow(id: "settings") }.keyboardShortcut(",")
         Divider()
         Toggle("Launch at Login", isOn: $launchAtLogin)
@@ -158,8 +162,11 @@ enum Notifier {
 /// Sparkle self-updater. It only starts when a real public key is in Info.plist (SUPublicEDKey),
 /// so a build made before the key is set up doesn't show update errors.
 final class Updater {
+    /// UserDefaults key for the menu's "Get Beta Updates" toggle.
+    static let betaKey = "BetaUpdates"
     let controller: SPUStandardUpdaterController
     let isConfigured: Bool
+    private let feeds = FeedChooser()
 
     init() {
         let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? ""
@@ -170,8 +177,18 @@ final class Updater {
         #else
         isConfigured = !key.isEmpty && !key.hasPrefix("REPLACE")
         #endif
-        controller = SPUStandardUpdaterController(startingUpdater: isConfigured, updaterDelegate: nil, userDriverDelegate: nil)
+        // Sparkle keeps a weak reference to its delegate; `feeds` is owned here.
+        controller = SPUStandardUpdaterController(startingUpdater: isConfigured, updaterDelegate: feeds, userDriverDelegate: nil)
     }
 
     func checkForUpdates() { controller.checkForUpdates(nil) }
+}
+
+/// With beta updates on, Sparkle reads the beta feed (the newest pull-request build or release, published by the
+/// Beta build and Release workflows) instead of SUFeedURL, which only ever lists full releases.
+final class FeedChooser: NSObject, SPUUpdaterDelegate {
+    static let betaFeed = "https://github.com/bigdoodr/ytarr/releases/download/beta-feed/appcast-beta.xml"
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        UserDefaults.standard.bool(forKey: Updater.betaKey) ? Self.betaFeed : nil
+    }
 }
