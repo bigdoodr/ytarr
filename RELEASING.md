@@ -15,6 +15,8 @@ staples, zips, and creates the GitHub release with `RELEASE_NOTES.md`, `YTArr.zi
 - **When a labelled pull request is merged into main.** Put `release:patch`, `release:minor` or `release:major` on the PR
   (update `RELEASE_NOTES.md` in the PR). On merge, the version is the next one after the newest `vX.Y.Z` tag, and the tag
   is created on the merge commit. A PR without one of those labels is merged without a release.
+  The release notes start with "YTArr <version>" and a "What's new" line from the PR's title, followed by
+  `RELEASE_NOTES.md` (its own first `# ` heading is dropped, so keep the version out of it).
 - **When you push a tag** like `v1.3.1` (the tag sets the version), as before.
 
 Build numbers (`CFBundleVersion`) are UTC timestamps (`20261209162000`), shared by releases and beta builds, so

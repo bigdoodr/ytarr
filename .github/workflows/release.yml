@@ -72,11 +72,25 @@ jobs:
             "$BUILD" "$VERSION" "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" || [ $? -eq 3 ]
 
       - name: Publish release
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           ASSETS="YTArr.zip"
           [ -f appcast.xml ] && ASSETS="$ASSETS appcast.xml"
+          # The version heading comes from the release, not the file, so it can't go stale.
+          {
+            echo "# YTArr $VERSION"
+            echo
+            if [ -n "$PR_NUMBER" ]; then
+              echo "## What's new in $VERSION"
+              echo "- $PR_TITLE (#$PR_NUMBER)"
+              echo
+            fi
+            sed '1{/^# /d;}' RELEASE_NOTES.md
+          } > "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" $ASSETS --target "$(git rev-parse HEAD)" \
-            --title "YTArr $VERSION" --notes-file RELEASE_NOTES.md
+            --title "YTArr $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
 
       - name: Point the beta feed at this release
         # People on beta updates move to the release too (its build number is newer than any beta before it).
