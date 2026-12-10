@@ -82,6 +82,16 @@ private func Self_mbToKBps(_ s: String) -> Int? {
     return max(1, Int((mb * 1000).rounded()))
 }
 private func redirect(_ to: String) -> Response { Response(status: .seeOther, headers: [.location: to]) }
+/// Back to the page a form was posted from (the Downloads menu is on every page), else to `fallback`.
+/// Only the path and query are kept, so this never redirects off the site.
+private func back(_ request: Request, fallback: String = "/activity") -> Response {
+    redirect(backPath(request.headers[.referer], fallback: fallback))
+}
+func backPath(_ referer: String?, fallback: String) -> String {
+    guard let r = referer, let u = URLComponents(string: r), u.path.hasPrefix("/"), !u.path.hasPrefix("//"),
+          u.path != "/login" else { return fallback }
+    return u.percentEncodedPath + (u.percentEncodedQuery.map { "?" + $0 } ?? "")
+}
 private func jsonString(_ v: String) -> String {
     guard let d = try? JSONEncoder().encode(v), let t = String(data: d, encoding: .utf8) else { return "\"\"" }
     return t
@@ -468,8 +478,15 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     // ---- Activity
     router.get("/activity") { _, _ in
         let status = await engine.status()
-        return html(H.page("Activity", active: "activity", status: status, refresh: true,
-                           Pages.activity(await store.snapshot(), status, await engine.recentLog())))
+        return html(H.page("Activity", active: "activity", status: status, refresh: true, Pages.activity(status)))
+    }
+    router.get("/activity/history") { request, _ in
+        let page = request.uri.queryParameters["page"].flatMap { Int(String($0)) } ?? 1
+        return html(H.page("Recent downloads", active: "activity", status: await engine.status(),
+                           Pages.history(await store.snapshot(), page: page)))
+    }
+    router.get("/activity/log") { _, _ in
+        html(H.page("Log", active: "activity", status: await engine.status(), refresh: true, Pages.log(await engine.recentLog())))
     }
     router.post("/activity/cancel") { _, _ in await engine.cancelCurrent(); return redirect("/activity") }
 
@@ -556,16 +573,16 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     router.post("/downloads/pause") { request, _ in
         let m = try await form(request).int("m", default: 0)
         await engine.pauseDownloads(minutes: m > 0 ? m : nil)
-        return redirect("/activity")
+        return back(request)
     }
-    router.post("/downloads/resume") { _, _ in await engine.resumeDownloads(); return redirect("/activity") }
+    router.post("/downloads/resume") { request, _ in await engine.resumeDownloads(); return back(request) }
     router.post("/downloads/limit") { request, _ in
         let f = try await form(request)
         let m = f.int("m", default: 0)
         await engine.setTempLimit(kbps: Self_mbToKBps(f.str("mb")), minutes: m > 0 ? m : nil)
-        return redirect("/activity")
+        return back(request)
     }
-    router.post("/downloads/limit-clear") { _, _ in await engine.setTempLimit(kbps: nil, minutes: nil); return redirect("/activity") }
+    router.post("/downloads/limit-clear") { request, _ in await engine.setTempLimit(kbps: nil, minutes: nil); return back(request) }
     router.post("/schedule/add") { request, _ in
         let f = try await form(request)
         let days = f.all("day").compactMap(Int.init).filter { (1...7).contains($0) }

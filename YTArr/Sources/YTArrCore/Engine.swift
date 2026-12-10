@@ -13,6 +13,16 @@ public actor Engine {
         public var pausedUntil: Date?      // set while waiting out a YouTube rate limit
         public var downloadsPaused = false // paused by the quick toggle or the schedule
         public var downloadsNote = ""      // e.g. "Downloads paused until Mon 8:00 AM", "Limited to 2 MB/s"
+        public var tempLimited = false     // a temporary limit set from the Downloads menu is in force
+        public var currentIsDownload = false
+        public var waiting: [QueuedItem] = [] // everything waiting to run, in order: picked work first, then source checks
+    }
+
+    /// One entry in the queue, for the Activity page.
+    public struct QueuedItem: Codable, Sendable {
+        public var source: String
+        public var what: String
+        public var held = false            // a download waiting out a pause
     }
 
     /// Something worth telling the person about (new downloads, or a source that started failing).
@@ -144,10 +154,25 @@ public actor Engine {
         }
         let names = queue.compactMap { id in st.sources.first { $0.id == id }?.name }
         let pol = policy(st.settings)
-        return Status(running: currentName, progress: progress, queued: names, updating: updating,
+        func name(_ id: UUID) -> String { st.sources.first { $0.id == id }?.name ?? "(removed source)" }
+        var waiting: [QueuedItem] = jobs.map { j in
+            switch j {
+            case .download(let id, let v): return QueuedItem(source: name(id), what: v.count == 1 ? "Download 1 picked video" : "Download \(v.count) picked videos", held: pol.paused)
+            case .scanVideos(let id): return QueuedItem(source: name(id), what: "List videos")
+            case .scanPlaylists(let id): return QueuedItem(source: name(id), what: "List playlists")
+            case .refreshCover(let id): return QueuedItem(source: name(id), what: "Refresh cover")
+            case .scanOlder(let id, _): return QueuedItem(source: name(id), what: "Find older episodes")
+            }
+        }
+        waiting += queue.map { QueuedItem(source: name($0), what: "Check for new videos") }
+        var s = Status(running: currentName, progress: progress, queued: names, updating: updating,
                       ytdlpVersion: cachedVersion, ytdlpPath: cachedPath, ffmpegDir: ytdlp.ffmpegDirectory(),
                       pausedUntil: pausedUntil.flatMap { $0 > Date() ? $0 : nil },
                       downloadsPaused: pol.paused, downloadsNote: pol.note)
+        s.tempLimited = tempLimit.map { $0.until > Date() } ?? false
+        s.currentIsDownload = currentIsDownload
+        s.waiting = waiting
+        return s
     }
 
     // MARK: Download controls

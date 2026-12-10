@@ -35,6 +35,21 @@ enum H {
     .dl form{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0}.dl select,.dl input[type=text]{width:auto}.dl input[type=text]{width:90px}
     .dl .line{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
     .pg{margin:8px 0;color:var(--mut);font-size:13px}.pg b{color:var(--fg)}.pg a{margin:0 2px}
+    .slayout{display:flex;gap:28px;align-items:flex-start}
+    .snav{display:flex;flex-direction:column;min-width:170px;position:sticky;top:12px}
+    .snav a{padding:8px 12px;border-radius:6px;text-decoration:none;color:inherit}
+    .snav a:hover{background:rgba(128,128,128,.15)}
+    .snav a.on{background:rgba(128,128,128,.25);font-weight:600}
+    .spane{display:none;flex:1;min-width:0}.spane.on{display:block}
+    .scontent{flex:1;min-width:0}.scontent h2:first-child,.spane h2:first-child{margin-top:0}
+    @media(max-width:700px){.slayout{flex-direction:column;gap:10px}.snav{flex-direction:row;flex-wrap:wrap;position:static}}
+    .dlbar{position:relative;display:flex;gap:6px;align-items:center}
+    .dlbar>form{margin:0}.dlbar button{padding:2px 10px;font-size:13px}
+    .dlbar details>summary{list-style:none;cursor:pointer;padding:2px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);font-size:13px;white-space:nowrap}
+    .dlbar details>summary::-webkit-details-marker{display:none}
+    .dlbar .st{font-weight:600}.dlbar .st.paused{color:var(--bad)}.dlbar .st.lim{color:var(--acc)}
+    .dlpop{position:absolute;top:calc(100% + 6px);left:0;z-index:40;width:max-content;max-width:92vw;box-shadow:0 8px 24px rgba(0,0,0,.18);background:var(--bg)}
+    .qt td:first-child{width:28px;color:var(--mut)}
     """
 
     /// Set when a password is configured, so every page offers Sign out.
@@ -49,15 +64,54 @@ enum H {
         else if let p = status.pausedUntil { state = "Paused until \(date(p)) (YouTube rate limit)" }
         else if let r = status.running { state = "Running: \(esc(r))" }
         else { state = "Idle" }
-        let dl = status.downloadsNote.isEmpty ? "" : " &middot; <a href=\"/activity\"><b>\(esc(status.downloadsNote))</b></a>"
         let ver = "YTArr \(esc(AppInfo.version)) &middot; " + (status.ytdlpVersion.map { "yt-dlp \(esc($0))" } ?? "yt-dlp not installed")
         return """
         <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        \(refresh ? "<meta http-equiv=\"refresh\" content=\"5\">" : "")
         <title>\(esc(title)) - YTArr</title><style>\(css)</style></head><body>
         <header><b>YTArr</b>\(nav("sources", "Sources", "/"))\(nav("profiles", "Profiles", "/profiles"))\(nav("recipes", "Recipes", "/recipes"))\(nav("activity", "Activity", "/activity"))\(nav("settings", "Settings", "/settings"))
-        <span class="r">\(state)\(dl) &middot; \(ver)\(showSignOut ? " &middot; <form class=\"signout\" method=\"post\" action=\"/logout\"><button>Sign out</button></form>" : "")</span></header><main>\(body)</main><div id=\"toast\"></div><script>function ytToast(m){var t=document.getElementById(\"toast\");t.textContent=m;t.className=\"on\";clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.className=\"\"},1800)}function ytTest(b,id){var o=document.getElementById(id);if(!window.fetch||!o)return true;o.innerHTML='<p class=mut>Testing...</p>';b.disabled=true;fetch(b.formAction+'?inline=1',{method:'POST',credentials:'same-origin',body:new URLSearchParams(new FormData(b.form))}).then(function(r){return r.text()}).then(function(t){o.innerHTML=t}).catch(function(e){o.innerHTML='<p class=bad>Test failed: '+e+'</p>'}).then(function(){b.disabled=false});return false}</script></body></html>
+        \(downloadsBar(status))
+        <span class="r">\(state) &middot; \(ver)\(showSignOut ? " &middot; <form class=\"signout\" method=\"post\" action=\"/logout\"><button>Sign out</button></form>" : "")</span></header><main>\(body)</main><div id=\"toast\"></div><script>function ytToast(m){var t=document.getElementById(\"toast\");t.textContent=m;t.className=\"on\";clearTimeout(window.__tt);window.__tt=setTimeout(function(){t.className=\"\"},1800)}function ytTest(b,id){var o=document.getElementById(id);if(!window.fetch||!o)return true;o.innerHTML='<p class=mut>Testing...</p>';b.disabled=true;fetch(b.formAction+'?inline=1',{method:'POST',credentials:'same-origin',body:new URLSearchParams(new FormData(b.form))}).then(function(r){return r.text()}).then(function(t){o.innerHTML=t}).catch(function(e){o.innerHTML='<p class=bad>Test failed: '+e+'</p>'}).then(function(){b.disabled=false});return false}\(refresh ? autoRefresh : "")</script></body></html>
         """
+    }
+
+    /// Reloads every 5 s, but not while something is being typed or the Downloads menu is open.
+    private static let autoRefresh = "setInterval(function(){var a=document.activeElement;if(a&&/^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName))return;if(document.querySelector('details[open]'))return;location.reload()},5000);"
+
+    /// Download controls in the top bar on every page (like SABnzbd): one-click pause or resume, plus a
+    /// menu with timed pause and a temporary speed limit. The forms post back to the page they came from.
+    static func downloadsBar(_ status: Engine.Status) -> String {
+        let label: String
+        if status.downloadsPaused { label = "<span class=\"st paused\">Paused</span>" }
+        else if !status.downloadsNote.isEmpty { label = "<span class=\"st lim\">\(esc(status.downloadsNote))</span>" }
+        else { label = "<span class=\"st\">Full speed</span>" }
+        let quick = status.downloadsPaused
+            ? "<form method=\"post\" action=\"/downloads/resume\"><button class=\"p\" title=\"Resume downloads\">Resume</button></form>"
+            : "<form method=\"post\" action=\"/downloads/pause\"><input type=\"hidden\" name=\"m\" value=\"0\"><button title=\"Pause downloads until you resume\">Pause</button></form>"
+        return """
+        <div class="dlbar">\(quick)
+        <details><summary>Downloads: \(label) &#9662;</summary>
+        <div class="dl dlpop">
+        <div>\(status.downloadsNote.isEmpty ? "Downloads are allowed at full speed." : "<b>" + esc(status.downloadsNote) + "</b>")</div>
+        <div class="line">
+        <form method="post" action="/downloads/pause">
+        <select name="m"><option value="15">15 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option><option value="360">6 hours</option><option value="0">Until I resume</option></select>
+        <button>Pause downloads</button></form>
+        \(status.downloadsPaused ? "<form method=\"post\" action=\"/downloads/resume\"><button class=\"p\">Resume</button></form>" : "")</div>
+        <div class="line">
+        <form method="post" action="/downloads/limit">
+        <span>Limit to</span><input type="text" name="mb" placeholder="MB/s">
+        <span>for</span><select name="m"><option value="30">30 minutes</option><option value="60">1 hour</option><option value="180">3 hours</option><option value="0">until cleared</option></select>
+        <button>Set limit</button></form>
+        \(status.tempLimited ? "<form method=\"post\" action=\"/downloads/limit-clear\"><button>Clear limit</button></form>" : "")</div>
+        <small>Pausing stops the current download (it picks up where it left off) and holds the queue; listing and Monitor-only checks keep running. The standing limit and schedule are in <a href="/settings#downloads">Settings, Downloads</a>.</small>
+        </div></details></div>
+        """
+    }
+
+    /// A left-hand list of sub-pages beside the page body, as on Settings. Each item is (id, label, href).
+    static func subnav(_ items: [(String, String, String)], active: String, _ body: String) -> String {
+        let links = items.map { "<a href=\"\($0.2)\"\($0.0 == active ? " class=\"on\"" : "")>\(esc($0.1))</a>" }.joined()
+        return "<div class=\"slayout\"><nav class=\"snav\">\(links)</nav><div class=\"scontent\">\(body)</div></div>"
     }
 
     static func loginPage(error: String?, next: String) -> String {
