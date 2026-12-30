@@ -64,6 +64,9 @@ public actor Engine {
     // YouTube throttling: when yt-dlp reports it we stop the run and wait, instead of failing through every video.
     private var throttled: (reason: String, minutes: Int)?
     private var pausedUntil: Date?
+    private var stopsInARow = 0            // YouTube stops since a video last came through; each one waits longer
+    private var lastStop: Date?
+    private var dateLookupsFailed: Set<String> = []   // rough dates that couldn't be improved; not retried until a restart
     private var log: [String] = []
     private var loopTask: Task<Void, Never>?
     private let box = ProcessBox()
@@ -241,7 +244,7 @@ public actor Engine {
         Task { await self.drain() }
         if ytPaused { return }
         fillTick += 1
-        if fillTick % 2 == 0 { Task { await self.fillSomeDates() } }
+        if fillTick % Self.fillEveryTicks == 0 { Task { await self.fillSomeDates() } }
     }
 
     private func drain() async {
@@ -373,25 +376,31 @@ public actor Engine {
 
     // MARK: YouTube throttling
 
-    /// yt-dlp output meaning YouTube is limiting us, with how long to back off (it says rate limits last up to an hour).
-    static func throttleReason(_ line: String) -> (reason: String, minutes: Int)? {
-        let l = line.lowercased()
-        if l.contains("rate-limited by youtube") { return ("YouTube is rate-limiting this connection", 60) }
-        if l.contains("not a bot") || l.contains("sign in to confirm") { return ("YouTube asked to confirm you're not a bot (try browser cookies in Settings)", 30) }
-        return nil
-    }
+    /// yt-dlp output meaning YouTube is limiting us, with how long to back off the first time.
+    static func throttleReason(_ line: String) -> (reason: String, minutes: Int)? { Throttle.reason(line) }
 
     private static let clockFormat: DateFormatter = { let f = DateFormatter(); f.dateFormat = "h:mm a"; return f }()
     static func clock(_ d: Date) -> String { clockFormat.string(from: d) }
 
-    /// Stops all work until the back-off ends. Anything that didn't finish is not marked as downloaded.
-    private func startPause(_ t: (reason: String, minutes: Int)) {
-        if let p = pausedUntil, p > Date() { return }
-        let until = Date().addingTimeInterval(Double(t.minutes) * 60)
+    /// Stops YouTube work until the back-off ends, for longer each time it happens in a row. Anything that didn't
+    /// finish is not marked as downloaded. `during` names work that isn't in the log otherwise, with yt-dlp's message.
+    private func startPause(_ t: (reason: String, minutes: Int), during: String? = nil) {
+        let now = Date()
+        if let p = pausedUntil, p > now { return }
+        if let l = lastStop, now.timeIntervalSince(l) > 86_400 { stopsInARow = 0 }   // an old block is no guide to today's
+        stopsInARow += 1; lastStop = now
+        let minutes = Throttle.pauseMinutes(first: t.minutes, stopsInARow: stopsInARow)
+        let until = now.addingTimeInterval(Double(minutes) * 60)
         pausedUntil = until
-        appendLog("Stopped: \(t.reason). Pausing all downloads until \(Self.clock(until)); videos that hadn't finished are not marked as downloaded.")
+        if let during { appendLog("  \(during)") }
+        let nth = stopsInARow > 1 ? ", stop \(stopsInARow) in a row" : ""
+        appendLog("Stopped: \(t.reason). Pausing YouTube work until \(Self.clock(until)) (\(minutes) min\(nth)); videos that hadn't finished are not marked as downloaded.")
         notify(Notice(kind: .problem, title: "YTArr paused", body: "\(t.reason). Resuming around \(Self.clock(until))."))
     }
+
+    /// A video came through, so the next stop starts from the short wait again. Listings don't count: YouTube often
+    /// keeps answering those while it refuses the videos themselves.
+    private func youTubeWorked() { stopsInARow = 0 }
 
     private func finish(_ id: UUID, _ statusIn: String, markInitial: Bool = false, keepSchedule keepIn: Bool = false) async {
         var status = statusIn, keepSchedule = keepIn
@@ -547,20 +556,22 @@ public actor Engine {
 
         await store.markDownloaded(id, ids: doneIDs)
         writeSidecars(paths: donePaths, profile: profile)
+        if !doneIDs.isEmpty, src.isYouTube { youTubeWorked() }
         if !doneIDs.isEmpty { await applyKeepLast(src) }
         if !doneIDs.isEmpty { await autoSonarr(src, paths: donePaths, settings: st.settings) }
         if !doneIDs.isEmpty { await notifyServers(src, st.settings) }
         if src.saveChannelCover == true, throttled == nil, !donePaths.isEmpty {
             await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
         }
+        let skipped = Throttle.unavailable(in: errors)
         let result: String
         if let t = throttled { startPause(t); result = "Paused - \(t.reason); retrying after \(Self.clock(pausedUntil ?? Date()))" }
         else if cancelled { result = "Cancelled" }
         else if done > 0 { result = "OK - \(done) new" + (status == 101 ? " - limit reached, more on the next check" : "") + (errors.isEmpty ? "" : " (\(errors.count) errors)") }
         else if status == 0 || errors.isEmpty { result = "OK - nothing new" }
-        else if errors.contains(where: { $0.localizedCaseInsensitiveContains("not a bot") || $0.localizedCaseInsensitiveContains("sign in") }) {
-            result = "Blocked by YouTube - set browser cookies in Settings"
-        } else { result = "Error: " + String(errors.last!.prefix(200)) }
+        else if errors.allSatisfy({ Throttle.unavailable($0) != nil }) { result = "OK - nothing new (skipped \(Throttle.summary(skipped)))" }
+        else if errors.contains(where: { Throttle.reason($0) != nil }) { result = "Blocked by YouTube - try again later" }
+        else { result = "Error: " + String(errors.last!.prefix(200)) }
         await finish(id, result, keepSchedule: throttled != nil)
     }
 
@@ -763,17 +774,27 @@ public actor Engine {
         return r.listed
     }
 
+    static let fillEveryTicks = 20                         // a tick is 30 seconds, so every 10 minutes
+    static let fillRestAfterStop: TimeInterval = 6 * 3600
+
+    /// Whether a video still needs its date looked up. One that failed is passed over, so it can't hold up the rest.
+    static func wantsDate(_ e: CatalogEntry, failed: Set<String>) -> Bool {
+        e.ignored != true && (e.date == nil || e.dateApprox == true) && !failed.contains(e.id)
+    }
+
     /// Slowly looks up exact upload dates (and lengths) for videos that only have a rough or missing one, and the
-    /// "last updated" date of playlists: a few per call, spaced out so YouTube isn't hammered.
+    /// "last updated" date of playlists: a few per call, spaced out so YouTube isn't hammered. This is the least
+    /// important YouTube work, so after a stop it waits for hours and leaves the first request to checks and downloads.
     private func fillSomeDates() async {
         guard !draining, currentID == nil, jobs.isEmpty, queue.isEmpty else { return }
         if let p = pausedUntil, p > Date() { return }
+        if let l = lastStop, Date().timeIntervalSince(l) < Self.fillRestAfterStop { return }
         let st = await store.snapshot()
         guard st.settings.fillDates != false else { return }
         let limit = 5
         var todo: [(UUID, CatalogKind, CatalogEntry)] = []
         for s in st.sources where todo.count < limit && !s.usesRecipe {
-            for e in await store.catalog(s.id, .videos) where e.ignored != true && (e.date == nil || e.dateApprox == true) {
+            for e in await store.catalog(s.id, .videos) where Self.wantsDate(e, failed: dateLookupsFailed) {
                 todo.append((s.id, .videos, e))
                 if todo.count >= limit { break }
             }
@@ -802,7 +823,10 @@ public actor Engine {
                 args = common + ["--skip-download", "--no-warnings", "-J", "--flat-playlist", "--playlist-items", "1", e.url]
             }
             _ = try? await ProcessRunner.run(exe, args, box: box) { sink.add($0) }
-            if let t = sink.lines.compactMap({ Self.throttleReason($0) }).first { startPause(t); return }
+            if let line = sink.lines.first(where: { Self.throttleReason($0) != nil }), let t = Self.throttleReason(line) {
+                startPause(t, during: "Looking up the date of \(kind == .videos ? "video" : "playlist") \(e.id) (\(e.title)): \(line)")
+                return
+            }
             var found = "", duration = ""
             if kind == .videos {
                 for l in sink.lines where l.hasPrefix("YTARR_DATE\t") {
@@ -815,8 +839,12 @@ public actor Engine {
                       let m = obj["modified_date"] as? String, let d = NFO.isoDate(m) {
                 found = d
             }
-            if found.isEmpty, e.date != nil { continue }   // keep the rough date rather than blanking it
-            await store.setMeta(sid, kind, [e.id: (found, duration)])
+            if !found.isEmpty, kind == .videos { youTubeWorked() }
+            if found.isEmpty {
+                if let why = Throttle.unavailable(in: sink.lines).values.first { appendLog("  No date for \(e.id) (\(e.title)): \(why)") }
+            }
+            if found.isEmpty, e.date != nil { dateLookupsFailed.insert(e.id) }   // keep the rough date rather than blanking it
+            else { await store.setMeta(sid, kind, [e.id: (found, duration)]) }
             try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
         }
     }
@@ -931,10 +959,14 @@ public actor Engine {
             if src.saveChannelCover == true, throttled == nil, !donePaths.isEmpty {
                 await saveCovers(src, dirs: Self.parentFolders(of: donePaths), exe: exe, ffmpegDir: ffmpegDir, settings: st.settings, force: false)
             }
+            if !doneIDs.isEmpty, src.isYouTube { youTubeWorked() }
             if let t = throttled { startPause(t) }
+            // Private, age-restricted and removed videos fail every time, so they are left out instead of kept for later.
+            let skipped = Throttle.unavailable(in: sink.lines)
+            if !skipped.isEmpty { appendLog("\(tag) Skipped \(Throttle.summary(skipped)): \(skipped.keys.sorted().joined(separator: ", "))") }
             // Stopped by a YouTube limit or a download pause (not by Cancel): keep the rest for later.
             let finished = Set(marked.map(\.id))
-            let leftover = picked.filter { !finished.contains($0.id) && !doneIDs.contains($0.id) }.map(\.id)
+            let leftover = picked.filter { !finished.contains($0.id) && !doneIDs.contains($0.id) && skipped[$0.id] == nil }.map(\.id)
             if (throttled != nil || pauseStop) && !leftover.isEmpty {
                 await store.holdDownloads(sid, leftover)
                 appendLog("\(tag) Kept \(leftover.count) picked video(s); they download when the pause ends")

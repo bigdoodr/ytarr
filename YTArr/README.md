@@ -96,10 +96,16 @@ high-confidence matches only; anything else waits on the Match to Sonarr page.
 ## YouTube rate limits
 Downloads are paced (a pause between requests and between videos, set in Settings). If YouTube still starts refusing
 ("rate-limited by YouTube", or a "not a bot" check), YTArr stops the run at once and pauses all YouTube work for 60 minutes
-(30 for a bot check) instead of failing through every remaining video, which only makes the block last longer.
+(30 for a bot check) instead of failing through every remaining video, which only makes the block last longer. Each stop in
+a row waits twice as long, up to 4 hours, until a video comes through again or a day passes. The log says what was
+running when YouTube refused.
 The header shows "Paused until ...", the source stays due, and checks resume by themselves. Sources that don't use YouTube (site recipes, archive.org, other sites) keep running. Anything that didn't finish
 isn't marked as downloaded. Videos you picked on the Browse page that hadn't downloaded yet are kept (even across a
-restart) and download by themselves when the pause ends. A browser-cookies setting (Settings) helps with bot checks. The "First check" choice
+restart) and download by themselves when the pause ends. Age-restricted, private, members-only and removed videos don't
+cause a pause: they are skipped, named in the log, and not kept for later. A browser-cookies setting (Settings) helps with bot checks.
+
+Upload dates are looked up in the background, five videos every 10 minutes, and not at all for 6 hours after YouTube refuses
+something. Untick **Look up upload dates in the background** (Settings) to do without them. The "First check" choice
 only applies once per source: **Everything** downloads the whole channel, so use **Index only** for big channels and
 pick videos on the Browse page.
 
