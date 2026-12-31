@@ -866,9 +866,12 @@ public actor Engine {
     static let fillEveryTicks = 20                         // a tick is 30 seconds, so every 10 minutes
     static let fillRestAfterStop: TimeInterval = 6 * 3600
 
-    /// Whether a video still needs its date looked up. One that failed is passed over, so it can't hold up the rest.
+    /// A video listed without a title, and we don't know why yet.
+    static func wantsLabel(_ e: CatalogEntry) -> Bool { e.untitled && e.unavailable == nil }
+
+    /// Whether a video still needs looking up. One that failed is passed over, so it can't hold up the rest.
     static func wantsDate(_ e: CatalogEntry, failed: Set<String>) -> Bool {
-        e.ignored != true && (e.date == nil || e.dateApprox == true) && !failed.contains(e.id)
+        e.ignored != true && (e.date == nil || e.dateApprox == true || wantsLabel(e)) && !failed.contains(e.id)
     }
 
     /// Slowly looks up exact upload dates (and lengths) for videos that only have a rough or missing one, and the
@@ -882,10 +885,13 @@ public actor Engine {
         guard st.settings.fillDates != false else { return }
         let limit = 5
         var todo: [(UUID, CatalogKind, CatalogEntry)] = []
-        for s in st.sources where todo.count < limit && !s.usesRecipe {
-            for e in await store.catalog(s.id, .videos) where Self.wantsDate(e, failed: dateLookupsFailed) {
-                todo.append((s.id, .videos, e))
-                if todo.count >= limit { break }
+        // Videos without a title go first, so Browse soon says why there's nothing to show ("private", "removed", ...).
+        for untitled in [true, false] {
+            for s in st.sources where todo.count < limit && !s.usesRecipe {
+                for e in await store.catalog(s.id, .videos) where Self.wantsLabel(e) == untitled && Self.wantsDate(e, failed: dateLookupsFailed) {
+                    todo.append((s.id, .videos, e))
+                    if todo.count >= limit { break }
+                }
             }
         }
         for s in st.sources where todo.count < limit && !s.usesRecipe {
@@ -907,7 +913,7 @@ public actor Engine {
             let args: [String]
             if kind == .videos {
                 args = common + ["--skip-download", "--no-warnings", "--print",
-                                 "YTARR_DATE\t%(id)s\t%(upload_date)s\t%(duration_string)s", e.url]
+                                 "YTARR_DATE\t%(id)s\t%(upload_date)s\t%(duration_string)s\t%(title)s", e.url]
             } else {
                 args = common + ["--skip-download", "--no-warnings", "-J", "--flat-playlist", "--playlist-items", "1", e.url]
             }
@@ -916,12 +922,13 @@ public actor Engine {
                 startPause(t, during: "Looking up the date of \(kind == .videos ? "video" : "playlist") \(e.id) (\(e.title)): \(line)")
                 return
             }
-            var found = "", duration = ""
+            var found = "", duration = "", title = ""
             if kind == .videos {
                 for l in sink.lines where l.hasPrefix("YTARR_DATE\t") {
                     let f = l.components(separatedBy: "\t")
                     if f.count >= 3, let d = NFO.isoDate(f[2]) { found = d }
                     if f.count >= 4, f[3] != "NA" { duration = f[3] }
+                    if f.count >= 5, f[4] != "NA" { title = f[4...].joined(separator: " ") }
                 }
             } else if let json = sink.lines.first(where: { $0.hasPrefix("{") }),
                       let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
@@ -930,12 +937,13 @@ public actor Engine {
             }
             if !found.isEmpty, kind == .videos { youTubeWorked() }
             if found.isEmpty {
-                let gone = Throttle.unavailable(in: sink.lines)
+                let gone = Throttle.unavailable(in: sink.lines, untitled: e.untitled)
                 if let why = gone.values.first { appendLog("  No date for \(e.id) (\(e.title)): \(why)") }
                 if kind == .videos { await store.markUnavailable(sid, gone) }
             }
+            if Self.wantsLabel(e) { dateLookupsFailed.insert(e.id) }   // one try per run, whatever came of it
             if found.isEmpty, e.date != nil { dateLookupsFailed.insert(e.id) }   // keep the rough date rather than blanking it
-            else { await store.setMeta(sid, kind, [e.id: (found, duration)]) }
+            else { await store.setMeta(sid, kind, [e.id: (found, duration, title)]) }
             try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
         }
     }

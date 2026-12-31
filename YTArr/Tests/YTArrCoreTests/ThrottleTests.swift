@@ -50,4 +50,26 @@ struct ThrottleTests {
         var ignored = undated; ignored.ignored = true
         #expect(!Engine.wantsDate(ignored, failed: []))
     }
+
+    @Test func untitledVideosAreLookedUpAndLabelled() {
+        var e = CatalogEntry(id: "abc", key: "Youtube", title: "abc", duration: "", url: "u")
+        #expect(e.untitled && Engine.wantsLabel(e))
+        e.date = ""   // looked up before, without finding out why
+        #expect(Engine.wantsDate(e, failed: []))
+        #expect(!Engine.wantsDate(e, failed: ["abc"]))
+        e.unavailable = "private"
+        #expect(!Engine.wantsLabel(e) && !Engine.wantsDate(e, failed: []))
+        e.unavailable = nil; e.title = "Part 6"
+        #expect(!e.untitled && !Engine.wantsDate(e, failed: []))
+        e.title = "[Deleted video]"
+        #expect(Engine.wantsLabel(e))
+
+        let plain = "ERROR: [youtube] abc: Video unavailable"
+        #expect(Throttle.unavailable(plain) == nil)
+        #expect(Throttle.unavailable(plain, untitled: true)?.why == "unavailable")
+        #expect(Throttle.unavailable(hidden, untitled: true)?.why == "private")
+        #expect(Throttle.unavailable(bot, untitled: true) == nil)
+        #expect(Throttle.unavailable("ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later.", untitled: true) == nil)
+        #expect(Throttle.unavailable("ERROR: [youtube] abc: Unable to download webpage: <urlopen error timed out>", untitled: true) == nil)
+    }
 }

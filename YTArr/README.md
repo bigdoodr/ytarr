@@ -105,7 +105,8 @@ restart) and download by themselves when the pause ends. Age-restricted, private
 cause a pause: they are skipped, named in the log, and not kept for later. A browser-cookies setting (Settings) helps with bot checks.
 
 Upload dates are looked up in the background, five videos every 10 minutes, and not at all for 6 hours after YouTube refuses
-something. Untick **Look up upload dates in the background** (Settings) to do without them. The "First check" choice
+something. Videos listed without a title go first, because YouTube lists private and deleted videos that way: Browse then says why
+("private", "removed", "unavailable"). Untick **Look up upload dates in the background** (Settings) to do without all this. The "First check" choice
 only applies once per source: **Everything** downloads the whole channel, so use **Index only** for big channels and
 pick videos on the Browse page.
 

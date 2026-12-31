@@ -23,7 +23,8 @@ enum Throttle {
 
     /// Why a video can't be fetched however often we try, from yt-dlp's error line ("ERROR: [youtube] <id>: ...").
     /// Nil for anything else, including failures that may pass (a rate limit, a network error, "try again later").
-    static func unavailable(_ line: String) -> (id: String, why: String)? {
+    /// A plain "Video unavailable" can pass too, unless the video is also listed without a title (`untitled`).
+    static func unavailable(_ line: String, untitled: Bool = false) -> (id: String, why: String)? {
         guard line.hasPrefix("ERROR:"), reason(line) == nil,
               let m = line.firstMatch(of: #/^ERROR: \[[^\]]+\] ([^\s:]+): (.+)/#) else { return nil }
         let l = m.2.lowercased()
@@ -33,14 +34,15 @@ enum Throttle {
             ("members-only", "members only"), ("join this channel", "members only"),
             ("has been removed", "removed"), ("has been terminated", "removed"),
         ]
-        guard let why = kinds.first(where: { l.contains($0.0) })?.1 else { return nil }
-        return (String(m.1), why)
+        if let why = kinds.first(where: { l.contains($0.0) })?.1 { return (String(m.1), why) }
+        let gone = untitled && !l.contains("try again") && ["video unavailable", "video is unavailable", "video is not available"].contains { l.contains($0) }
+        return gone ? (String(m.1), "unavailable") : nil
     }
 
     /// Every such video in a run's output, by id.
-    static func unavailable(in lines: [String]) -> [String: String] {
+    static func unavailable(in lines: [String], untitled: Bool = false) -> [String: String] {
         var out: [String: String] = [:]
-        for l in lines { if let u = unavailable(l) { out[u.id] = u.why } }
+        for l in lines { if let u = unavailable(l, untitled: untitled) { out[u.id] = u.why } }
         return out
     }
 

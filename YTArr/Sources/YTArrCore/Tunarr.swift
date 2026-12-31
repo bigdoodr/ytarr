@@ -59,7 +59,7 @@ public enum Tunarr {
             guard e.ignored != true, seen.insert(e.id).inserted else { continue }
             if e.section == "short" && src.skipShorts || e.section == "live" && src.skipLive { continue }
             if let r = regex, r.firstMatch(in: e.title, range: NSRange(e.title.startIndex..., in: e.title)) == nil { continue }
-            if e.unavailable != nil || ["[private video]", "[deleted video]"].contains(e.title.lowercased()) { plan.unavailable += 1; continue }
+            if e.unavailable != nil || (e.untitled && e.title != e.id) { plan.unavailable += 1; continue }
             guard let ms = milliseconds(e.duration) else { plan.noLength += 1; continue }
             plan.items.append(Item(videoID: e.id, title: e.title, url: "https://www.youtube.com/watch?v=\(e.id)", durationMs: ms))
         }

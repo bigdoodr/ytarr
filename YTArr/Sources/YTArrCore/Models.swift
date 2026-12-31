@@ -35,6 +35,9 @@ public struct CatalogEntry: Codable, Identifiable, Hashable, Sendable {
     public var dateApprox: Bool?   // true while the date is only a rough guess from the channel listing
     public var ignored: Bool?      // hidden from Browse and never downloaded automatically
     public var unavailable: String? // why YouTube won't play it without an account ("age-restricted", "private", ...)
+
+    /// Listed with no title: YouTube shows private and deleted videos that way, so these are looked up first.
+    public var untitled: Bool { title == id || ["[private video]", "[deleted video]"].contains(title.lowercased()) }
 }
 
 /// A media profile: how yt-dlp should fetch and name things (like a Sonarr quality profile).
