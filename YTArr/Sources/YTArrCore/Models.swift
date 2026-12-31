@@ -34,6 +34,7 @@ public struct CatalogEntry: Codable, Identifiable, Hashable, Sendable {
     public var date: String?       // upload date, yyyy-MM-dd ("" = couldn't be found)
     public var dateApprox: Bool?   // true while the date is only a rough guess from the channel listing
     public var ignored: Bool?      // hidden from Browse and never downloaded automatically
+    public var unavailable: String? // why YouTube won't play it without an account ("age-restricted", "private", ...)
 }
 
 /// A media profile: how yt-dlp should fetch and name things (like a Sonarr quality profile).
@@ -130,6 +131,16 @@ public struct Source: Codable, Identifiable, Hashable, Sendable {
     public var sonarrSeriesID: Int?       // match downloads to this Sonarr series' episodes ("Match to Sonarr")
     public var sonarrShowName: String?    // name used in renamed files; nil = the series title in Sonarr
     public var sonarrAuto: Bool?          // after each download, rename confident matches and ask Sonarr to import them
+    public var tunarrPlaylist: String?    // name of the Tunarr playlist this source's videos are sent to (nil = off)
+    public var tunarrOrder: TunarrOrder?  // nil = oldest first
+    public var tunarrTitle: String?       // only send videos whose title matches this pattern
+    public var tunarrShowID: String?      // the playlist YTArr made in Tunarr
+    public var tunarrSent: String?        // fingerprint of what was last sent, so an unchanged playlist isn't sent again
+    public var tunarrStatus: String?      // how the last send went
+    public var fullListAt: Date?          // when every video was last listed (Tunarr sources: finds removed videos)
+
+    /// True when this source's videos also go to a Tunarr playlist. Only YouTube links are sent.
+    public var sendsToTunarr: Bool { isYouTube && !(tunarrPlaylist ?? "").isEmpty }
 
     /// True when a site recipe (not yt-dlp) handles this source.
     public var usesRecipe: Bool { recipeID != nil }
@@ -204,6 +215,7 @@ public struct Settings: Codable, Hashable, Sendable {
     public var jellyfinAPIKey: String?
     public var absURL: String?
     public var absAPIToken: String?
+    public var tunarrURL: String?
     public var sonarrURL: String?
     public var sonarrAPIKey: String?
 }

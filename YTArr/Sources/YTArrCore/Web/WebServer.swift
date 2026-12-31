@@ -106,6 +106,7 @@ private func applyMediaFields(_ f: Form, _ s: inout Settings) {
     s.absURL = f.str("absURL")
     if !f.str("absAPIToken").isEmpty { s.absAPIToken = f.str("absAPIToken") }
     if s.absURL?.isEmpty == true { s.absAPIToken = nil }
+    s.tunarrURL = f.str("tunarrURL").isEmpty ? nil : f.str("tunarrURL")
     s.sonarrURL = f.str("sonarrURL")
     if !f.str("sonarrAPIKey").isEmpty { s.sonarrAPIKey = f.str("sonarrAPIKey") }
     if s.sonarrURL?.isEmpty == true { s.sonarrAPIKey = nil }
@@ -238,6 +239,9 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
         s.sonarrSeriesID = Int(f.str("sonarrSeries"))
         s.sonarrShowName = f.str("sonarrShowName").isEmpty ? nil : f.str("sonarrShowName")
         s.sonarrAuto = f.bool("sonarrAuto")
+        s.tunarrPlaylist = f.str("tunarrPlaylist").isEmpty ? nil : f.str("tunarrPlaylist")
+        s.tunarrOrder = TunarrOrder(rawValue: f.str("tunarrOrder"))
+        s.tunarrTitle = f.str("tunarrTitle").isEmpty ? nil : f.str("tunarrTitle")
         if s.name.isEmpty { s.name = s.url }
     }
     router.post("/sources") { request, _ in
@@ -257,8 +261,10 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     router.post("/sources/:id") { request, ctx in
         guard let id = uuid(ctx), var s = await store.source(id) else { return notFound() }
         let hadFeed = s.podcastFeed == true
+        let before = [s.tunarrPlaylist, s.tunarrOrder?.rawValue, s.tunarrTitle]
         apply(try await form(request), to: &s)
         await store.upsert(s)
+        if s.sendsToTunarr, before != [s.tunarrPlaylist, s.tunarrOrder?.rawValue, s.tunarrTitle] { await engine.sendToTunarr(id, force: false) }
         return redirect(s.podcastFeed == true && !hadFeed ? "/sources/\(id)" : "/")
     }
     router.post("/sources/:id/delete") { _, ctx in
@@ -322,6 +328,11 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
     router.post("/sources/:id/scan") { _, ctx in
         guard let id = uuid(ctx) else { return notFound() }
         await engine.scanVideos(id)
+        return redirect("/sources/\(id)/browse")
+    }
+    router.post("/sources/:id/tunarr") { _, ctx in
+        guard let id = uuid(ctx) else { return notFound() }
+        await engine.sendToTunarr(id, force: true)
         return redirect("/sources/\(id)/browse")
     }
     router.post("/sources/:id/older") { request, ctx in
@@ -560,6 +571,10 @@ public func makeRouter(store: Store, engine: Engine, password: String?, username
                 out += "<p class=ok>Audiobookshelf: connected. \(libs.count) libraries: \(H.esc(libs.map(\.name).joined(separator: ", ")))</p>"
             } catch { out += "<p class=bad>Audiobookshelf: \(H.esc(error.localizedDescription))</p>" }
         } else { out += "<p class=mut>Audiobookshelf: not configured.</p>" }
+        if Tunarr.configured(s) {
+            do { out += "<p class=ok>Tunarr: \(H.esc(try await Tunarr.test(s)))</p>" }
+            catch { out += "<p class=bad>Tunarr: \(H.esc(error.localizedDescription))</p>" }
+        } else { out += "<p class=mut>Tunarr: not configured.</p>" }
         if MediaServers.sonarrConfigured(s) {
             do {
                 let list = try await MediaServers.sonarrSeries(s)

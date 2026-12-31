@@ -220,7 +220,7 @@ public actor Store {
             var e = n
             guard let o = old[e.id] else { return e }
             if o.downloaded { e.downloaded = true }
-            e.ignored = o.ignored; e.isNew = o.isNew
+            e.ignored = o.ignored; e.isNew = o.isNew; e.unavailable = o.unavailable
             if o.dateApprox != true, let d = o.date, e.dateApprox == true || e.date == nil { e.date = d; e.dateApprox = o.dateApprox }
             return e
         }
@@ -278,9 +278,19 @@ public actor Store {
         for i in entries.indices {
             guard let m = meta[entries[i].id] else { continue }
             entries[i].date = m.date; entries[i].dateApprox = nil
+            if !m.date.isEmpty { entries[i].unavailable = nil }   // it answered, so it can be watched again
             if entries[i].duration.isEmpty, !m.duration.isEmpty { entries[i].duration = m.duration }
         }
         writeCatalog(id, kind, entries)
+    }
+
+    /// Remembers why YouTube won't play these videos ("age-restricted", "private", ...), by id.
+    public func markUnavailable(_ id: UUID, _ why: [String: String]) {
+        guard !why.isEmpty else { return }
+        var entries = catalog(id, .videos)
+        guard entries.contains(where: { why[$0.id] != nil && $0.unavailable != why[$0.id] }) else { return }
+        for i in entries.indices { if let w = why[entries[i].id] { entries[i].unavailable = w } }
+        writeCatalog(id, .videos, entries)
     }
 
     /// Adds videos we haven't listed before to the front of the catalog, flagged as new. Returns just those.
