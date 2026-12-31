@@ -515,11 +515,11 @@ enum Pages {
         <p class="mut">Optional. After a source downloads something, YTArr asks the server to rescan the library you pick for that source (on the source's page, once connected here).</p>
         <form class="f" method="post" action="/settings">
         <input type="hidden" name="section" value="media">
-        \(H.input("Jellyfin address", "jellyfinURL", s.jellyfinURL ?? "", hint: "e.g. http://mac-mini.local:8096"))
+        \(H.input("Jellyfin address", "jellyfinURL", s.jellyfinURL ?? "", hint: "e.g. http://localhost:8096"))
         \(H.input("Jellyfin API key", "jellyfinAPIKey", "", hint: (s.jellyfinAPIKey ?? "").isEmpty ? "Create one in Jellyfin: Dashboard, API Keys" : "A key is saved. Leave blank to keep it.", type: "password"))
-        \(H.input("Audiobookshelf address", "absURL", s.absURL ?? "", hint: "e.g. http://mac-mini.local:13378"))
-        \(H.input("Tunarr address", "tunarrURL", s.tunarrURL ?? "", hint: "Optional, for sending sources to Tunarr playlists. e.g. http://mac-mini.local:8000. Tunarr needs yt-dlp set up, and its channels need the ErsatzTV next backend."))
-        \(H.input("Sonarr address", "sonarrURL", s.sonarrURL ?? "", hint: "Optional, for Match to Sonarr. e.g. http://mac-mini.local:8989"))
+        \(H.input("Audiobookshelf address", "absURL", s.absURL ?? "", hint: "e.g. http://localhost:13378"))
+        \(H.input("Tunarr address", "tunarrURL", s.tunarrURL ?? "", hint: "Optional, for sending sources to Tunarr playlists. e.g. http://localhost:8000. Tunarr needs yt-dlp set up, and its channels need the ErsatzTV next backend."))
+        \(H.input("Sonarr address", "sonarrURL", s.sonarrURL ?? "", hint: "Optional, for Match to Sonarr. e.g. http://localhost:8989"))
         \(H.input("Sonarr API key", "sonarrAPIKey", "", hint: (s.sonarrAPIKey ?? "").isEmpty ? "Sonarr: Settings, General, API Key" : "A key is saved. Leave blank to keep it.", type: "password"))
         \(H.input("Audiobookshelf API token", "absAPIToken", "", hint: (s.absAPIToken ?? "").isEmpty ? "A user's API token in Audiobookshelf (an admin user is needed to scan)" : "A token is saved. Leave blank to keep it.", type: "password"))
         <div class="full row"><button class="p">Save</button> <button formaction="/settings/media-test" onclick="return ytTest(this,'mediaTestOut')">Test</button></div>
