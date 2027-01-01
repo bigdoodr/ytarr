@@ -86,7 +86,7 @@ enum Pages {
                 """
                 <tr data-t="\(H.esc(v.title.lowercased()))"><td><input type="checkbox" name="v" value="\(H.esc(v.id))"></td>\
                 <td>\(H.esc(v.title))</td><td>\(H.esc(v.duration))</td><td>\(dateCell(v))</td>\
-                <td>\(v.downloaded ? "<span class=\"pill ok\">downloaded</span>" : (v.isNew == true ? "<span class=\"pill\">new</span>" : ""))</td></tr>
+                <td>\(v.downloaded ? "<span class=\"pill ok\">downloaded</span>" : v.unavailable.map { "<span class=\"pill\">" + H.esc($0) + "</span>" } ?? (v.isNew == true ? "<span class=\"pill\">new</span>" : ""))</td></tr>
                 """
             }.joined()
             let seen = fresh > 0 && tid == "vids" ? "<form method=\"post\" action=\"/sources/\(id)/seen\" style=\"margin-bottom:8px\"><button>Mark all as seen</button></form>" : ""
@@ -150,6 +150,7 @@ enum Pages {
         \(src.sonarrSeriesID != nil ? "<a class=\"btn\" href=\"/sources/\(id)/sonarr\">Match to Sonarr</a>" : "")
         \(src.usesRecipe ? "<form method=\"post\" action=\"/sources/\(id)/older\" class=\"row\" data-busy=\"Looking...\"><button title=\"Walks the recipe's older pages and lists what it finds here. Nothing downloads until you pick episodes.\">Find older episodes</button><input type=\"number\" name=\"steps\" value=\"12\" min=\"1\" max=\"240\" style=\"width:80px\"><small>pages or months back</small></form>" : "")</div>
         <p class="mut">Browse what's available and choose what to download. Scanning only lists titles; it never downloads.</p>
+        \(tunarrLine(src))
         \(busyNote)
         <style>.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0;border-bottom:1px solid #8884}.tabs a{padding:8px 14px;border-radius:8px 8px 0 0;text-decoration:none;color:inherit;opacity:.65}.tabs a.on{opacity:1;font-weight:600;border-bottom:3px solid currentColor}.pane{display:none}.pane.on{display:block}.pane>h2{display:none}.scanline{margin:8px 0;padding:8px 12px;border-radius:8px;background:#8881}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a317;animation:yp 1s infinite}.tabs a.act::after{content:'';display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:#e8a317;animation:yp 1s infinite}@keyframes yp{50%{opacity:.25}}</style>
         \(vidSection)
@@ -177,6 +178,16 @@ enum Pages {
           if(wasBusy&&!d.busy){location.reload();return}
           wasBusy=d.busy;setTimeout(poll,d.busy?2000:4000)}).catch(function(){setTimeout(poll,5000)})}
         setTimeout(poll,1500)})();</script>
+        """
+    }
+
+    /// How the source's Tunarr playlist is doing, with a button to send it now.
+    private static func tunarrLine(_ src: Source) -> String {
+        guard src.sendsToTunarr else { return "" }
+        let s = src.tunarrStatus ?? "not sent yet"
+        return """
+        <div class="row"><span class="\(s.hasPrefix("Error") ? "bad" : "mut")">Tunarr: \(H.esc(s))</span>
+        <form method="post" action="/sources/\(src.id)/tunarr" data-busy="Sending..."><button title="Updates the playlist from the list below. It doesn't contact YouTube.">Send to Tunarr</button></form></div>
         """
     }
 
@@ -285,6 +296,11 @@ enum Pages {
         \(mediaField("Sonarr series", "sonarrSeries", "Sonarr", current: src.sonarrSeriesID.map(String.init), sonarr, none: "None (don't match to Sonarr)"))
         \(H.input("Show name for Sonarr", "sonarrShowName", src.sonarrShowName ?? "", hint: "Used in renamed files: Show - S01E02 - Title. Blank = the series title in Sonarr."))
         \(H.check("Rename and import after each download", "sonarrAuto", src.sonarrAuto ?? false))
+        \(H.input("Tunarr playlist", "tunarrPlaylist", src.tunarrPlaylist ?? "", hint: Tunarr.configured(st.settings)
+            ? "A name for a new playlist in Tunarr. Its channels can then stream this source's videos from YouTube, with nothing downloaded. Works best with Monitor only. Blank = don't send."
+            : "Not connected. Add Tunarr's address under Settings, Media servers, to use this."))
+        \(H.select("Order in Tunarr", "tunarrOrder", TunarrOrder.allCases.map { ($0.rawValue, $0.label) }, selected: (src.tunarrOrder ?? .oldest).rawValue))
+        \(H.input("Only send titles matching", "tunarrTitle", src.tunarrTitle ?? "", hint: "Optional regex, case-insensitive, for the Tunarr playlist only"))
         \(H.check("Monitor only (no auto-download)", "monitorOnly", src.monitorOnly ?? false))
         \(H.check("Serve a podcast feed", "podcastFeed", src.podcastFeed ?? false))
         \(feedURL.map { "<label>Feed link</label><div><input type=\"text\" readonly value=\"" + H.esc($0) + "\" onclick=\"this.select()\"><small>Add this in a podcast app. Anyone with the link can listen, so keep it private. Other devices need network access turned on in the menu bar Settings.</small></div>" } ?? "")
@@ -499,10 +515,11 @@ enum Pages {
         <p class="mut">Optional. After a source downloads something, YTArr asks the server to rescan the library you pick for that source (on the source's page, once connected here).</p>
         <form class="f" method="post" action="/settings">
         <input type="hidden" name="section" value="media">
-        \(H.input("Jellyfin address", "jellyfinURL", s.jellyfinURL ?? "", hint: "e.g. http://mac-mini.local:8096"))
+        \(H.input("Jellyfin address", "jellyfinURL", s.jellyfinURL ?? "", hint: "e.g. http://localhost:8096"))
         \(H.input("Jellyfin API key", "jellyfinAPIKey", "", hint: (s.jellyfinAPIKey ?? "").isEmpty ? "Create one in Jellyfin: Dashboard, API Keys" : "A key is saved. Leave blank to keep it.", type: "password"))
-        \(H.input("Audiobookshelf address", "absURL", s.absURL ?? "", hint: "e.g. http://mac-mini.local:13378"))
-        \(H.input("Sonarr address", "sonarrURL", s.sonarrURL ?? "", hint: "Optional, for Match to Sonarr. e.g. http://mac-mini.local:8989"))
+        \(H.input("Audiobookshelf address", "absURL", s.absURL ?? "", hint: "e.g. http://localhost:13378"))
+        \(H.input("Tunarr address", "tunarrURL", s.tunarrURL ?? "", hint: "Optional, for sending sources to Tunarr playlists. e.g. http://localhost:8000. Tunarr needs yt-dlp set up, and its channels need the ErsatzTV next backend."))
+        \(H.input("Sonarr address", "sonarrURL", s.sonarrURL ?? "", hint: "Optional, for Match to Sonarr. e.g. http://localhost:8989"))
         \(H.input("Sonarr API key", "sonarrAPIKey", "", hint: (s.sonarrAPIKey ?? "").isEmpty ? "Sonarr: Settings, General, API Key" : "A key is saved. Leave blank to keep it.", type: "password"))
         \(H.input("Audiobookshelf API token", "absAPIToken", "", hint: (s.absAPIToken ?? "").isEmpty ? "A user's API token in Audiobookshelf (an admin user is needed to scan)" : "A token is saved. Leave blank to keep it.", type: "password"))
         <div class="full row"><button class="p">Save</button> <button formaction="/settings/media-test" onclick="return ytTest(this,'mediaTestOut')">Test</button></div>

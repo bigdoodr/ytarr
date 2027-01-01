@@ -105,7 +105,8 @@ restart) and download by themselves when the pause ends. Age-restricted, private
 cause a pause: they are skipped, named in the log, and not kept for later. A browser-cookies setting (Settings) helps with bot checks.
 
 Upload dates are looked up in the background, five videos every 10 minutes, and not at all for 6 hours after YouTube refuses
-something. Untick **Look up upload dates in the background** (Settings) to do without them. The "First check" choice
+something. Videos listed without a title go first, because YouTube lists private and deleted videos that way: Browse then says why
+("private", "removed", "unavailable"). Untick **Look up upload dates in the background** (Settings) to do without all this. The "First check" choice
 only applies once per source: **Everything** downloads the whole channel, so use **Index only** for big channels and
 pick videos on the Browse page.
 
@@ -120,6 +121,28 @@ downloads something, YTArr asks that library to rescan. Audiobookshelf's token m
 The keys are stored in plain text in `state.json`, like the web password; keep that file private.
 Note: plain `http://` to a LAN address is fine, but macOS App Transport Security can block plain http to a custom
 domain name from the menu-bar app (use the IP, a `.local` name, or https).
+
+## Tunarr channels that stream from YouTube
+[Tunarr](https://tunarr.com) can play YouTube videos on its channels without a local file ("remote streams"). YTArr can fill
+in the list: a source's videos become a **Tunarr playlist**, in the order you choose, and stay up to date.
+
+1. In Tunarr: set the yt-dlp path (Settings > FFmpeg > Remote Stream Tools), and turn on **Use ErsatzTV next Backend** for
+   each channel that will play these videos (channel > Streaming). Tunarr can't play remote streams without it.
+2. In YTArr: add Tunarr's address under Settings > Media servers, and press Test.
+3. On a source: give it a **Tunarr playlist** name, an order (oldest first, newest first, as listed on YouTube, or shuffled)
+   and, if you like, a pattern the titles must match. **Monitor only** fits best, so new uploads are added and not downloaded.
+4. In Tunarr: schedule the playlist in a slot. With **Rebuild each cycle** on, the channel picks up later changes by itself.
+
+To play videos in blocks, use one source per block: a YouTube playlist can be its own source (Browse > Playlists).
+
+After each check YTArr sends only what changed; adding videos to Tunarr doesn't contact YouTube. Ignored videos, and ones known to
+be age-restricted, private, members only or removed, are left out, and so are videos whose length isn't known yet. A channel is
+listed in full once a week to drop videos that are gone. If a playlist would suddenly lose more than a quarter of its videos,
+it is left alone until you press **Send to Tunarr** on the Browse page.
+
+YTArr only writes to playlists it made and never deletes anything in Tunarr. Videos that drop out of a playlist stay under
+Library > Remote Streams there, and so does the playlist itself if you clear the name or remove the source. Tunarr asks YouTube
+for each video when it plays, from the same connection as YTArr, and doesn't know when YTArr is paused by a rate limit.
 
 ## Big backlogs
 **Max downloads per check** (on the source) caps how many videos one check downloads. The rest follow on later checks,

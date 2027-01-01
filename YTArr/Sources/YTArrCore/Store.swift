@@ -221,6 +221,8 @@ public actor Store {
             guard let o = old[e.id] else { return e }
             if o.downloaded { e.downloaded = true }
             e.ignored = o.ignored; e.isNew = o.isNew
+            if o.untitled, !e.untitled { return e }   // it was private or deleted and is back, so look it up afresh
+            e.unavailable = o.unavailable
             if o.dateApprox != true, let d = o.date, e.dateApprox == true || e.date == nil { e.date = d; e.dateApprox = o.dateApprox }
             return e
         }
@@ -271,16 +273,27 @@ public actor Store {
         if ignored { appendArchive(id, touched) }
     }
 
-    /// Fills in looked-up details: the exact date ("" = couldn't be found) and, for videos listed without one, the length.
-    public func setMeta(_ id: UUID, _ kind: CatalogKind, _ meta: [String: (date: String, duration: String)]) {
+    /// Fills in looked-up details: the exact date ("" = couldn't be found) and, for videos listed without them, the title and length.
+    public func setMeta(_ id: UUID, _ kind: CatalogKind, _ meta: [String: (date: String, duration: String, title: String)]) {
         guard !meta.isEmpty else { return }
         var entries = catalog(id, kind)
         for i in entries.indices {
             guard let m = meta[entries[i].id] else { continue }
             entries[i].date = m.date; entries[i].dateApprox = nil
+            if !m.date.isEmpty { entries[i].unavailable = nil }   // it answered, so it can be watched again
             if entries[i].duration.isEmpty, !m.duration.isEmpty { entries[i].duration = m.duration }
+            if entries[i].untitled, !m.title.isEmpty { entries[i].title = m.title }
         }
         writeCatalog(id, kind, entries)
+    }
+
+    /// Remembers why YouTube won't play these videos ("age-restricted", "private", ...), by id.
+    public func markUnavailable(_ id: UUID, _ why: [String: String]) {
+        guard !why.isEmpty else { return }
+        var entries = catalog(id, .videos)
+        guard entries.contains(where: { why[$0.id] != nil && $0.unavailable != why[$0.id] }) else { return }
+        for i in entries.indices { if let w = why[entries[i].id] { entries[i].unavailable = w } }
+        writeCatalog(id, .videos, entries)
     }
 
     /// Adds videos we haven't listed before to the front of the catalog, flagged as new. Returns just those.
@@ -293,6 +306,11 @@ public actor Store {
         var fresh: [CatalogEntry] = []
         for var e in listed {
             if let i = idx[e.id] {
+                if current[i].untitled, !e.untitled {   // it was private or deleted and is back
+                    current[i].title = e.title; current[i].duration = e.duration; current[i].unavailable = nil
+                    if (current[i].date ?? "").isEmpty { current[i].date = e.date; current[i].dateApprox = e.dateApprox }
+                    changed = true
+                }
                 if e.dateApprox == nil, let d = e.date, current[i].dateApprox == true || current[i].date == nil {
                     current[i].date = d; current[i].dateApprox = nil; changed = true
                 }

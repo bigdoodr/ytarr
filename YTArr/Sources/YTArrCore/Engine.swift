@@ -44,11 +44,15 @@ public actor Engine {
         case download(UUID, [String])
         case refreshCover(UUID)
         case scanOlder(UUID, Int)        // site recipes: walk older listing pages into the catalog
+        case sendToTunarr(UUID, force: Bool)
 
         var isDownload: Bool { if case .download = self { return true }; return false }
+        /// Sending to Tunarr only uses the saved lists, so it keeps going while YouTube work is paused.
+        var usesYouTube: Bool { if case .sendToTunarr = self { return false }; return true }
         var sourceID: UUID {
             switch self {
-            case .scanVideos(let i), .scanPlaylists(let i), .download(let i, _), .refreshCover(let i), .scanOlder(let i, _): return i
+            case .scanVideos(let i), .scanPlaylists(let i), .download(let i, _), .refreshCover(let i), .scanOlder(let i, _),
+                 .sendToTunarr(let i, _): return i
             }
         }
     }
@@ -138,6 +142,9 @@ public actor Engine {
     /// Site recipe sources: lists older episodes (`steps` pages or months back) into the catalog, without downloading.
     public func findOlder(_ id: UUID, steps: Int) { enqueue(.scanOlder(id, max(1, min(steps, 240)))) }
 
+    /// Updates the source's Tunarr playlist from the saved list. `force` also accepts a playlist that shrinks a lot.
+    public func sendToTunarr(_ id: UUID, force: Bool) { enqueue(.sendToTunarr(id, force: force)) }
+
     private func enqueue(_ job: Job) {
         if !jobs.contains(job) { jobs.append(job) }
         Task { await self.drain() }
@@ -165,6 +172,7 @@ public actor Engine {
             case .scanPlaylists(let id): return QueuedItem(source: name(id), what: "List playlists")
             case .refreshCover(let id): return QueuedItem(source: name(id), what: "Refresh cover")
             case .scanOlder(let id, _): return QueuedItem(source: name(id), what: "Find older episodes")
+            case .sendToTunarr(let id, _): return QueuedItem(source: name(id), what: "Send to Tunarr")
             }
         }
         waiting += queue.map { QueuedItem(source: name($0), what: "Check for new videos") }
@@ -260,6 +268,7 @@ public actor Engine {
                     if await store.source(id)?.isYouTube == false { keepQ.append(id) } else { dropped += 1 }
                 }
                 for j in jobs {
+                    if !j.usesYouTube { keepJ.append(j); continue }
                     if await store.source(j.sourceID)?.isYouTube == false { keepJ.append(j); continue }
                     if case .download(let sid, let ids) = j { await store.holdDownloads(sid, ids); held += ids.count }
                     else { dropped += 1 }
@@ -283,8 +292,8 @@ public actor Engine {
                     if await store.source(id)?.monitorOnly == true { pick = i; break }
                 }
                 guard let i = pick else { break }
-                await runCheck(queue.remove(at: i))
-            } else { await runCheck(queue.removeFirst()) }
+                await checkAndSend(queue.remove(at: i))
+            } else { await checkAndSend(queue.removeFirst()) }
         }
     }
 
@@ -557,6 +566,7 @@ public actor Engine {
         await store.markDownloaded(id, ids: doneIDs)
         writeSidecars(paths: donePaths, profile: profile)
         if !doneIDs.isEmpty, src.isYouTube { youTubeWorked() }
+        await store.markUnavailable(id, Throttle.unavailable(in: errors))
         if !doneIDs.isEmpty { await applyKeepLast(src) }
         if !doneIDs.isEmpty { await autoSonarr(src, paths: donePaths, settings: st.settings) }
         if !doneIDs.isEmpty { await notifyServers(src, st.settings) }
@@ -605,18 +615,97 @@ public actor Engine {
             await store.mutateSource(id) { $0.baselinedTabs = Array(known) }
         }
         // A channel lists newest first, so the newest uploads are enough after the first listing.
-        let newest: Int? = src.kind == .channel ? 100 : nil
+        let newest: Int? = src.kind == .channel && !Self.wantsFullList(src) ? 100 : nil
         let r = await listAllTabs(exe, src, settings, ffmpegDir, sections: known, newest: newest)
         if cancelled { await finish(id, "Cancelled"); return }
         if let e = r.error { await finish(id, "Error: could not list videos: \(e)"); return }
 
         let fresh = await store.mergeNew(id, r.entries).filter { $0.ignored != true }
+        await keepFullList(src, r, sections: known, newest: newest)
         guard !fresh.isEmpty else { await finish(id, "Monitor - nothing new"); return }
         let n = fresh.count
         let titles = fresh.prefix(3).map(\.title).joined(separator: "; ")
         notify(Notice(kind: .newVideos, title: "YTArr: \(src.name)",
                          body: (n == 1 ? "1 new video: " : "\(n) new videos: ") + String(titles.prefix(140))))
         await finish(id, "Monitor - \(n) new video\(n == 1 ? "" : "s") (not downloaded)")
+    }
+
+    // MARK: Tunarr
+
+    /// Tunarr plays whatever is in the playlist, so a channel is listed in full once a week to drop videos that are gone
+    /// from YouTube. Playlists are always listed in full.
+    static func wantsFullList(_ src: Source, now: Date = Date()) -> Bool {
+        src.sendsToTunarr && now.timeIntervalSince(src.fullListAt ?? .distantPast) > 7 * 86_400
+    }
+
+    /// After a complete listing of a source that goes to Tunarr, the saved list takes YouTube's order and loses videos that
+    /// are gone. A tab that couldn't be listed leaves the saved list alone, or its videos would look removed.
+    private func keepFullList(_ src: Source, _ r: (entries: [CatalogEntry], error: String?, listed: Set<String>),
+                              sections: Set<String>, newest: Int?) async {
+        let wanted = Set(ArgBuilder.tabs(src).map { $0.section ?? "video" }).intersection(sections)
+        guard src.sendsToTunarr, newest == nil, r.error == nil, wanted.isSubset(of: r.listed) else { return }
+        await store.saveCatalog(src.id, .videos, r.entries)
+        await store.mutateSource(src.id) { $0.fullListAt = Date() }
+    }
+
+    /// Runs a check, then brings the source's Tunarr playlist up to date.
+    private func checkAndSend(_ id: UUID) async {
+        await runCheck(id)
+        guard let src = await store.source(id), src.sendsToTunarr, src.lastStatus != "Cancelled" else { return }
+        // A Monitor-only check has just listed the videos. Others only look for downloads, so list them here.
+        if src.monitorOnly != true { await listForTunarr(src) }
+        await updateTunarr(id, force: false)
+    }
+
+    private func listForTunarr(_ src: Source) async {
+        if let p = pausedUntil, p > Date() { return }
+        let settings = await store.snapshot().settings
+        guard let exe = await ytdlp.executable(settings) else { return }
+        currentID = src.id; currentName = src.name; cancelled = false; throttled = nil
+        defer { currentID = nil; currentName = nil; progress = "" }
+        let first = await store.catalog(src.id, .videos).isEmpty
+        let newest: Int? = src.kind == .channel && !first && !Self.wantsFullList(src) ? 100 : nil
+        let tabs = Set(ArgBuilder.tabs(src).map { $0.section ?? "video" })
+        let r = await listAllTabs(exe, src, settings, ytdlp.ffmpegDirectory(), sections: tabs, newest: newest)
+        if cancelled { return }
+        if let e = r.error { appendLog("[\(src.name)] Couldn't list videos for Tunarr: \(e)"); return }
+        _ = await store.mergeNew(src.id, r.entries)
+        await keepFullList(src, r, sections: tabs, newest: newest)
+    }
+
+    /// Sends the source's saved list to its Tunarr playlist. Never contacts YouTube.
+    private func updateTunarr(_ id: UUID, force: Bool) async {
+        guard let src = await store.source(id), src.sendsToTunarr, let name = src.tunarrPlaylist else { return }
+        let settings = await store.snapshot().settings
+        let catalog = await store.catalog(id, .videos)
+        guard !catalog.isEmpty else { return }   // not listed yet: the first check gets here again
+        currentID = id; currentName = src.name; progress = "Sending to Tunarr..."; cancelled = false
+        defer { currentID = nil; currentName = nil; progress = "" }
+        var status: String
+        do {
+            guard Tunarr.configured(settings) else { throw MediaServers.Failure.notConfigured }
+            let plan = try Tunarr.plan(src, catalog)
+            let r = try await Tunarr.sync(plan.items, name: name, showID: src.tunarrShowID, fingerprint: src.tunarrSent, force: force,
+                                          send: try Tunarr.transport(settings.tunarrURL),
+                                          progress: { n, of in self.setProgress("Sending to Tunarr: \(n) of \(of)") },
+                                          cancelled: { self.cancelled })
+            var left: [String] = []
+            if plan.unavailable > 0 { left.append("\(plan.unavailable) unavailable") }
+            if plan.noLength > 0 { left.append("\(plan.noLength) without a known length") }
+            status = "\(r.count) videos in \"\(name)\"" + (r.added > 0 ? ", \(r.added) new to Tunarr" : "")
+                + (left.isEmpty ? "" : "; left out " + left.joined(separator: " and "))
+            if r.changed { appendLog("[\(src.name)] Tunarr: \(status)") }
+            await store.mutateSource(id) { $0.tunarrShowID = r.showID; $0.tunarrSent = r.fingerprint }
+        } catch {
+            let why = (error as? MediaServers.Failure).map { _ in "add Tunarr's address under Settings > Media servers" } ?? error.localizedDescription
+            status = "Error: \(why)"
+            appendLog("[\(src.name)] Tunarr: \(status)")
+            // Only on a change, so a playlist that keeps failing doesn't notify on every check.
+            if src.tunarrStatus != status, (error as? Tunarr.Failure) != .cancelled {
+                notify(Notice(kind: .problem, title: "YTArr: \(src.name)", body: String("Tunarr: \(why)".prefix(160))))
+            }
+        }
+        await store.mutateSource(id) { $0.tunarrStatus = status }
     }
 
     // MARK: After downloads
@@ -777,9 +866,12 @@ public actor Engine {
     static let fillEveryTicks = 20                         // a tick is 30 seconds, so every 10 minutes
     static let fillRestAfterStop: TimeInterval = 6 * 3600
 
-    /// Whether a video still needs its date looked up. One that failed is passed over, so it can't hold up the rest.
+    /// A video listed without a title, and we don't know why yet.
+    static func wantsLabel(_ e: CatalogEntry) -> Bool { e.untitled && e.unavailable == nil }
+
+    /// Whether a video still needs looking up. One that failed is passed over, so it can't hold up the rest.
     static func wantsDate(_ e: CatalogEntry, failed: Set<String>) -> Bool {
-        e.ignored != true && (e.date == nil || e.dateApprox == true) && !failed.contains(e.id)
+        e.ignored != true && (e.date == nil || e.dateApprox == true || wantsLabel(e)) && !failed.contains(e.id)
     }
 
     /// Slowly looks up exact upload dates (and lengths) for videos that only have a rough or missing one, and the
@@ -793,10 +885,13 @@ public actor Engine {
         guard st.settings.fillDates != false else { return }
         let limit = 5
         var todo: [(UUID, CatalogKind, CatalogEntry)] = []
-        for s in st.sources where todo.count < limit && !s.usesRecipe {
-            for e in await store.catalog(s.id, .videos) where Self.wantsDate(e, failed: dateLookupsFailed) {
-                todo.append((s.id, .videos, e))
-                if todo.count >= limit { break }
+        // Videos without a title go first, so Browse soon says why there's nothing to show ("private", "removed", ...).
+        for untitled in [true, false] {
+            for s in st.sources where todo.count < limit && !s.usesRecipe {
+                for e in await store.catalog(s.id, .videos) where Self.wantsLabel(e) == untitled && Self.wantsDate(e, failed: dateLookupsFailed) {
+                    todo.append((s.id, .videos, e))
+                    if todo.count >= limit { break }
+                }
             }
         }
         for s in st.sources where todo.count < limit && !s.usesRecipe {
@@ -818,7 +913,7 @@ public actor Engine {
             let args: [String]
             if kind == .videos {
                 args = common + ["--skip-download", "--no-warnings", "--print",
-                                 "YTARR_DATE\t%(id)s\t%(upload_date)s\t%(duration_string)s", e.url]
+                                 "YTARR_DATE\t%(id)s\t%(upload_date)s\t%(duration_string)s\t%(title)s", e.url]
             } else {
                 args = common + ["--skip-download", "--no-warnings", "-J", "--flat-playlist", "--playlist-items", "1", e.url]
             }
@@ -827,12 +922,13 @@ public actor Engine {
                 startPause(t, during: "Looking up the date of \(kind == .videos ? "video" : "playlist") \(e.id) (\(e.title)): \(line)")
                 return
             }
-            var found = "", duration = ""
+            var found = "", duration = "", title = ""
             if kind == .videos {
                 for l in sink.lines where l.hasPrefix("YTARR_DATE\t") {
                     let f = l.components(separatedBy: "\t")
                     if f.count >= 3, let d = NFO.isoDate(f[2]) { found = d }
                     if f.count >= 4, f[3] != "NA" { duration = f[3] }
+                    if f.count >= 5, f[4] != "NA" { title = f[4...].joined(separator: " ") }
                 }
             } else if let json = sink.lines.first(where: { $0.hasPrefix("{") }),
                       let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
@@ -841,10 +937,13 @@ public actor Engine {
             }
             if !found.isEmpty, kind == .videos { youTubeWorked() }
             if found.isEmpty {
-                if let why = Throttle.unavailable(in: sink.lines).values.first { appendLog("  No date for \(e.id) (\(e.title)): \(why)") }
+                let gone = Throttle.unavailable(in: sink.lines, untitled: e.untitled)
+                if let why = gone.values.first { appendLog("  No date for \(e.id) (\(e.title)): \(why)") }
+                if kind == .videos { await store.markUnavailable(sid, gone) }
             }
+            if Self.wantsLabel(e) { dateLookupsFailed.insert(e.id) }   // one try per run, whatever came of it
             if found.isEmpty, e.date != nil { dateLookupsFailed.insert(e.id) }   // keep the rough date rather than blanking it
-            else { await store.setMeta(sid, kind, [e.id: (found, duration)]) }
+            else { await store.setMeta(sid, kind, [e.id: (found, duration, title)]) }
             try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
         }
     }
@@ -853,6 +952,7 @@ public actor Engine {
         let sid: UUID
         switch job {
         case .scanVideos(let i), .scanPlaylists(let i), .download(let i, _), .refreshCover(let i), .scanOlder(let i, _): sid = i
+        case .sendToTunarr(let i, let force): await updateTunarr(i, force: force); return
         }
         guard let src = await store.source(sid) else { return }
         let st = await store.snapshot()
@@ -897,7 +997,9 @@ public actor Engine {
             if let e = r.error { appendLog("\(tag) Scan \(e == "cancelled" ? "cancelled" : "failed: \(e)")"); return }
             await store.saveCatalog(sid, playlists ? .playlists : .videos, r.entries)
             appendLog("\(tag) Found \(r.entries.count) \(noun)")
+            if !playlists, src.sendsToTunarr { jobs.append(.sendToTunarr(sid, force: false)) }
 
+        case .sendToTunarr: break   // handled above
         case .scanOlder:
             appendLog("\(tag) \"Find older episodes\" is only for site recipe sources")
 
@@ -964,6 +1066,7 @@ public actor Engine {
             // Private, age-restricted and removed videos fail every time, so they are left out instead of kept for later.
             let skipped = Throttle.unavailable(in: sink.lines)
             if !skipped.isEmpty { appendLog("\(tag) Skipped \(Throttle.summary(skipped)): \(skipped.keys.sorted().joined(separator: ", "))") }
+            await store.markUnavailable(sid, skipped)
             // Stopped by a YouTube limit or a download pause (not by Cancel): keep the rest for later.
             let finished = Set(marked.map(\.id))
             let leftover = picked.filter { !finished.contains($0.id) && !doneIDs.contains($0.id) && skipped[$0.id] == nil }.map(\.id)
@@ -1145,6 +1248,7 @@ public actor Engine {
             appendLog("\(tag) Error: this source's site recipe no longer exists"); return
         }
         switch job {
+        case .sendToTunarr: break   // never reaches here (runJob handles it, and recipe sources can't use it)
         case .scanVideos:
             progress = "Reading the episode list..."
             appendLog("\(tag) Reading the episode list (nothing will be downloaded)...")
